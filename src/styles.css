@@ -1,0 +1,74 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  background: canvas;
+  color: canvastext;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  max-width: 60rem;
+  margin-inline: auto;
+  padding: 2rem 1.25rem 4rem;
+}
+
+button,
+.asset-select,
+.asset {
+  min-height: 44px;
+}
+
+.actions {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+.destination-label {
+  display: block;
+  margin-top: 1.5rem;
+  font-weight: 600;
+}
+
+textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 0.5rem;
+  border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  font: 0.875rem ui-monospace, monospace;
+  resize: vertical;
+}
+
+button {
+  border: 1px solid ButtonBorder;
+  border-radius: 0.5rem;
+  padding: 0.5rem 1rem;
+  font: inherit;
+}
+
+.meeting {
+  border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  border-radius: 0.75rem;
+  padding: 1rem;
+  margin-block: 1rem;
+}
+
+.asset {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-block: 0.25rem;
+}
+
+.ready {
+  color: green;
+}
+
+.pending {
+  color: gray;
+}

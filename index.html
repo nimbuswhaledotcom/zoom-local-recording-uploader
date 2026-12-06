@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Zoom Local Recording Uploader</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Zoom Local Recording Uploader</h1>
+        <p>Review local recordings, then upload them to storage you control.</p>
+      </header>
+      <section aria-labelledby="scan-heading">
+        <h2 id="scan-heading">Recordings</h2>
+        <div class="actions">
+          <button id="scan" type="button">Scan now</button>
+          <button id="upload" type="button" disabled>Upload selected</button>
+        </div>
+        <div id="status" role="status"></div>
+        <label class="destination-label" for="destination">Destination JSON</label>
+        <textarea
+          id="destination"
+          rows="10"
+          spellcheck="false"
+          placeholder='{"id":"archive","name":"Archive","kind":"local","concurrency":1,"config":{"root":"/path/to/archive"}}'
+        ></textarea>
+        <ul id="recordings"></ul>
+      </section>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
