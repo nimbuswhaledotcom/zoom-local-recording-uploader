@@ -59,6 +59,55 @@ fn an_invalid_config_is_reported() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid agent config"));
 }
 
+#[test]
+fn a_run_that_leaves_failed_files_exits_non_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let zoom = temp.path().join("zoom");
+    let good = zoom.join("2026-12-05 09.30.00 Good 111111111");
+    let bad = zoom.join("2026-12-05 10.30.00 Bad 222222222");
+    std::fs::create_dir_all(&good).unwrap();
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(good.join("good.mp4"), b"a recording").unwrap();
+    // An empty file can never be uploaded, so its job fails.
+    std::fs::write(bad.join("bad.mp4"), b"").unwrap();
+    let config = temp.path().join("agent.json");
+    let config_json = serde_json::json!({
+        "discovery": {"roots": [zoom], "stability_seconds": 0},
+        "destination": {"id": "d", "name": "d", "kind": "local",
+                        "config": {"root": temp.path().join("dest")}},
+        "ledger_path": temp.path().join("ledger.sqlite3"),
+    });
+    std::fs::write(&config, config_json.to_string()).unwrap();
+
+    let output = run(&[config.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("will be retried on the next run"),
+        "{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["verified"], 1, "the good file is still uploaded");
+    assert_eq!(report["failed_jobs"], 1);
+
+    // The failed job is retried by every run and stays reported until its source is gone,
+    // so the status does not silently turn green while it is still unprocessed.
+    let output = run(&[config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(3));
+    std::fs::remove_dir_all(&bad).unwrap();
+    let output = run(&[config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn help_documents_the_exit_statuses() {
+    let text = String::from_utf8_lossy(&run(&["--help"]).stdout).into_owned();
+    assert!(
+        text.contains("EXIT STATUS:") && text.contains("3 "),
+        "{text}"
+    );
+}
+
 /// Needs a POSIX `kill`, so it only runs on Unix.
 #[cfg(unix)]
 mod graceful_stop {

@@ -91,6 +91,10 @@ pub struct RunReport {
     pub manifested: usize,
     pub failed: usize,
     pub stopped: usize,
+    /// Jobs still `failed` when the run ended: they ran out of attempts or failed
+    /// permanently, and will be tried again by the next run. Zero means nothing is left
+    /// that needs attention.
+    pub failed_jobs: usize,
 }
 
 /// Token bucket. The bucket holds at most one second of traffic, so an idle period never
@@ -290,6 +294,9 @@ impl UploadQueue {
             }
         }
         report.manifested = self.publish_verified().await?;
+        report.failed_jobs = self
+            .ledger
+            .count_jobs(&self.destination_id, UploadJobStatus::Failed)?;
         Ok(report)
     }
 
@@ -1416,6 +1423,10 @@ mod tests {
             .unwrap();
         assert_eq!((report.failed, report.verified), (3, 0));
         assert_eq!(
+            report.failed_jobs, 1,
+            "the job is left failed for the caller to see"
+        );
+        assert_eq!(
             fixture.jobs()[0].status,
             crate::model::UploadJobStatus::Failed
         );
@@ -1436,6 +1447,7 @@ mod tests {
             ),
             (1, 1, 1, 0)
         );
+        assert_eq!(report.failed_jobs, 0);
         let job = fixture.jobs().remove(0);
         assert_eq!(job.status, crate::model::UploadJobStatus::Manifested);
         assert_eq!(job.attempts, 0, "attempts count the current run only");

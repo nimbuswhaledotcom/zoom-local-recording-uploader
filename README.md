@@ -150,7 +150,9 @@ every ready asset is eligible. `ZOOM_UPLOADER_LEDGER` can supply the ledger path
 `ledger_path`; on Unix the ledger directory and file are created readable by the current
 user only. Ctrl-C (SIGINT) or SIGTERM stops the run gracefully: transfers are paused, their
 progress is saved, and the next run resumes them (a second signal quits immediately). The
-exit status is 0 on success, 1 on error, 2 for bad usage, and 130/143 when interrupted.
+exit status is 0 when every file is uploaded, 1 when the run could not complete, 2 for bad
+usage, 3 when the run finished but some files are still failed (the next run retries them),
+and 130/143 when interrupted.
 Secret values in a destination's `config` are replaced with placeholders before the
 configuration is stored in the ledger, and URLs and tokens are removed from stored error
 messages. The per-destination concurrency is independent of `global_concurrency`; the

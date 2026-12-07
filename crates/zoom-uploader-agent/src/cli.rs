@@ -24,7 +24,12 @@ SIGNALS:
     on the next run. A second signal exits immediately.
 
 EXIT STATUS:
-    0 success, 1 error, 2 bad usage, 130 interrupted by SIGINT, 143 by SIGTERM";
+    0   every file is uploaded (or there was nothing to do)
+    1   the run could not complete (bad config, unreachable destination, ...)
+    2   bad usage
+    3   the run finished but some files are still failed; the next run retries them
+    130 interrupted by SIGINT
+    143 interrupted by SIGTERM";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {

@@ -8,6 +8,7 @@ use zoom_uploader_agent::{run_agent_until, UploadRequest};
 
 const EXIT_ERROR: u8 = 1;
 const EXIT_USAGE: u8 = 2;
+const EXIT_FAILED_JOBS: u8 = 3;
 const EXIT_SIGINT: u8 = 130;
 // Only reachable where SIGTERM exists.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -134,7 +135,16 @@ async fn main() -> ExitCode {
     match run_agent_until(request, shutdown).await {
         Ok(report) => {
             print_json(&report);
-            ExitCode::from(signalled.load(Ordering::SeqCst))
+            match signalled.load(Ordering::SeqCst) {
+                0 if report.failed_jobs > 0 => {
+                    eprintln!(
+                        "{} file(s) could not be uploaded and will be retried on the next run",
+                        report.failed_jobs
+                    );
+                    ExitCode::from(EXIT_FAILED_JOBS)
+                }
+                code => ExitCode::from(code),
+            }
         }
         Err(error) => {
             eprintln!("upload failed: {error}");
