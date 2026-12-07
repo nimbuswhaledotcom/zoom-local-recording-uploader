@@ -112,7 +112,7 @@ uploadButton.addEventListener('click', async () => {
     const report = await invoke('upload_recordings', {
       request: { discovery: discoveryConfig(), destination, selected },
     });
-    status.textContent = `Verified ${report.verified}; manifested ${report.manifested}; failed ${report.failed}.`;
+    status.textContent = `Verified ${report.verified}; manifested ${report.manifested}; unresolved failed jobs ${report.failed_jobs ?? 0}.`;
   } catch (error) {
     status.textContent = `Upload failed: ${error.message ?? error}`;
   } finally {
