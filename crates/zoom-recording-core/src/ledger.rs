@@ -736,6 +736,36 @@ impl Ledger {
             })
             .collect())
     }
+
+    /// Every job for a destination whose metadata was already written (`manifested`) or is
+    /// ready to be (`verified`), oldest first. Used to rebuild a deleted `index.json` without
+    /// losing meetings that left the verified queue in an earlier run.
+    pub fn publishable_jobs(&self, destination_id: &str) -> Result<Vec<VerifiedJob>> {
+        let connection = self.connection.lock().map_err(|_| poisoned())?;
+        let mut statement = connection
+            .prepare(&format!(
+                "{JOB_SELECT} WHERE j.status IN ('verified','manifested','uploaded')
+                 AND j.destination_id=?1 ORDER BY j.created_at, j.id"
+            ))
+            .map_err(connection_error)?;
+        let rows = statement
+            .query_map(params![destination_id], map_job_row)
+            .map_err(connection_error)?;
+        let rows = rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(connection_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| VerifiedJob {
+                job: row.job,
+                asset: row.asset,
+                folder: row.folder,
+                meeting_uuid: row.zoom_meeting_id,
+                started_at: row.started_at,
+                topic: row.topic,
+            })
+            .collect())
+    }
 }
 
 /// Columns shared by every query that loads a job together with its asset and meeting.

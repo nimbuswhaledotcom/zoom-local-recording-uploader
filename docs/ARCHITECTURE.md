@@ -148,8 +148,9 @@ The reusable metadata writer writes this layout:
 
 The root index is cumulative and organized by meeting UTC start month. It is one JSON
 document limited to 32 MiB (roughly 60,000 files); an oversized or unparsable index stops
-publishing with an error naming the file, and is never replaced. The dated manifest
-is idempotent by stable source asset ID and records meeting metadata, relative path,
+publishing with an error naming the file, and is never replaced. When the index is missing,
+publishing rebuilds it from every manifested and verified job in the ledger. The dated
+manifest is idempotent by stable source asset ID and records meeting metadata, relative path,
 provider object identifier, size, SHA-256, source file type, and completed status. The
 README explains the layout and duplicate-prevention fields. Existing documents are merged
 rather than replaced.

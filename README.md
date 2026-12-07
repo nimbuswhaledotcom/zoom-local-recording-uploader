@@ -305,8 +305,8 @@ each. An `index.json` that is larger than the limit, or that does not parse, mak
 publishing stop with an error naming the file and explaining the limit; the existing
 `index.json` is left untouched, and the verified jobs stay verified so the next run retries
 publishing once the file is fixed. Removing `index.json` is safe: the next run rebuilds it
-from the ledger. A destination that outgrows the limit needs fewer files or a separate
-destination/prefix for older months.
+from the ledger, including meetings published in earlier runs. A destination that outgrows
+the limit needs fewer files or a separate destination/prefix for older months.
 
 The manifest contains source identity, remote path, size, SHA-256, timestamps, and final
 status. It is merged idempotently and never overwrites a good record with a partial one.

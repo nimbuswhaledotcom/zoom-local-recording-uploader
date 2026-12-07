@@ -12,8 +12,8 @@ use crate::destinations::{DestinationFailure, DestinationProvider, UploadSession
 use crate::integrity::{hash_file, hashes_match};
 use crate::ledger::{AttemptRecord, Ledger, QueuedAsset, VerifiedJob};
 use crate::manifest::{
-    merge_manifest, merge_monthly_index, metadata_paths, serialize_document, FileRecord,
-    IndexedMeeting, MeetingManifest, MonthlyIndex,
+    merge_file, merge_manifest, merge_monthly_index, metadata_paths, serialize_document,
+    FileRecord, IndexedMeeting, MeetingManifest, MonthlyIndex,
 };
 use crate::model::UploadJobStatus;
 use crate::CoreError;
@@ -755,8 +755,16 @@ impl UploadQueue {
     ///
     /// Jobs become `manifested` only after the index is written, so any failure leaves them
     /// `verified` and the next run repeats the (idempotent) metadata writes without
-    /// uploading anything again.
+    /// uploading anything again. A missing `index.json` is rebuilt from every job the ledger
+    /// already published, so removing the index never drops older meetings.
     async fn publish_verified(&self) -> crate::Result<usize> {
+        let mut index = self.read_index().await?;
+        let rebuilt = if index.is_none() {
+            index = self.rebuild_index().await?;
+            index.is_some()
+        } else {
+            false
+        };
         let mut published = 0;
         loop {
             let batch = self
@@ -765,9 +773,15 @@ impl UploadQueue {
             if batch.is_empty() {
                 break;
             }
-            published += self.publish_batch(batch).await?;
+            published += self.publish_batch(batch, &mut index).await?;
         }
-        if published > 0 {
+        if rebuilt && published == 0 {
+            if let Some(document) = index.as_ref() {
+                self.write_json("index.json", document, INDEX_INLINE_LIMIT)
+                    .await?;
+            }
+        }
+        if published > 0 || rebuilt {
             self.provider
                 .write_small(
                     "README.md",
@@ -779,71 +793,42 @@ impl UploadQueue {
         Ok(published)
     }
 
-    async fn publish_batch(&self, batch: Vec<VerifiedJob>) -> crate::Result<usize> {
-        struct Group {
-            manifest: MeetingManifest,
-            month: String,
-            manifest_path: String,
-        }
+    /// Rebuild the root index from every job whose metadata was already written or is ready
+    /// to be written. Only called when `index.json` is confirmed missing; a corrupt or
+    /// unreadable index is an error and is never replaced.
+    async fn rebuild_index(&self) -> crate::Result<Option<MonthlyIndex>> {
+        let jobs = self.ledger.publishable_jobs(&self.destination_id)?;
         let now = chrono::Utc::now();
-        let mut groups: BTreeMap<String, Group> = BTreeMap::new();
-        let mut job_ids = Vec::with_capacity(batch.len());
-        for record in &batch {
-            let meeting_id = meeting_identifier(record.meeting_uuid.as_deref(), &record.folder);
-            let extension = record
-                .asset
-                .path
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or("bin");
-            let key = record.job.destination_key.clone().unwrap_or_else(|| {
-                crate::manifest::media_path(
-                    &meeting_id,
-                    &record.asset.id,
-                    extension,
-                    record.started_at,
-                    record.job.created_at,
-                )
-            });
-            let paths = metadata_paths(&meeting_id, record.started_at, record.job.created_at);
-            let file = FileRecord {
-                source_file_id: record.asset.id.clone(),
-                file_type: record.asset.kind.as_str().into(),
-                extension: extension.into(),
-                relative_path: key.clone(),
-                destination_key: key,
-                provider_file_id: record.job.provider_file_id.clone(),
-                size_bytes: record.asset.size,
-                sha256: record
-                    .job
-                    .content_hash
-                    .clone()
-                    .unwrap_or_else(|| "unknown".into()),
-                status: "completed".into(),
-                exported_at: now.to_rfc3339(),
+        let mut index: Option<MonthlyIndex> = None;
+        for group in publish_groups(&jobs, now).into_values() {
+            let indexed = IndexedMeeting {
+                meeting_uuid: group.manifest.meeting_uuid.clone(),
+                topic: group.manifest.topic.clone(),
+                start_time: group.manifest.start_time.clone(),
+                end_time: None,
+                duration_minutes: None,
+                manifest_path: group.manifest_path,
+                files: group.manifest.files.clone(),
             };
-            let group = groups
-                .entry(paths.manifest_path.clone())
-                .or_insert_with(|| Group {
-                    manifest: MeetingManifest {
-                        schema_version: 1,
-                        meeting_uuid: meeting_id.clone(),
-                        topic: Some(record.topic.clone()),
-                        start_time: record.started_at.map(|value| value.to_rfc3339()),
-                        end_time: None,
-                        duration_minutes: None,
-                        updated_at: now.to_rfc3339(),
-                        files: Vec::new(),
-                    },
-                    month: paths.month.clone(),
-                    manifest_path: paths.manifest_path.clone(),
-                });
-            group.manifest.files.push(file);
-            job_ids.push(record.job.id.clone());
+            let current = index.take();
+            index = Some(merge_monthly_index(
+                current,
+                indexed,
+                group.month,
+                now.to_rfc3339(),
+            ));
         }
+        Ok(index)
+    }
 
-        let mut index = self.read_index().await?;
-        for group in groups.into_values() {
+    async fn publish_batch(
+        &self,
+        batch: Vec<VerifiedJob>,
+        index: &mut Option<MonthlyIndex>,
+    ) -> crate::Result<usize> {
+        let now = chrono::Utc::now();
+        let job_ids: Vec<String> = batch.iter().map(|record| record.job.id.clone()).collect();
+        for group in publish_groups(&batch, now).into_values() {
             let old = self
                 .read_json::<MeetingManifest>(&group.manifest_path)
                 .await?;
@@ -863,15 +848,16 @@ impl UploadQueue {
                 manifest_path: group.manifest_path,
                 files: merged.files.clone(),
             };
-            index = Some(merge_monthly_index(
-                index,
+            let current = index.take();
+            *index = Some(merge_monthly_index(
+                current,
                 indexed,
                 group.month,
                 now.to_rfc3339(),
             ));
         }
-        if let Some(index) = index {
-            self.write_json("index.json", &index, INDEX_INLINE_LIMIT)
+        if let Some(document) = index.as_ref() {
+            self.write_json("index.json", document, INDEX_INLINE_LIMIT)
                 .await?;
         }
         for job_id in &job_ids {
@@ -924,7 +910,8 @@ impl UploadQueue {
                     "index.json: {detail}. The v1 index format keeps every meeting in one \
                      JSON document of at most {INDEX_INLINE_LIMIT} bytes (32 MiB), roughly \
                      60,000 files or 15,000 four-file meetings. Fix index.json, or remove it \
-                     to have the next run rebuild it from the ledger; nothing else was changed"
+                     so the next run rebuilds it from every published meeting in the ledger; \
+                     nothing else was changed"
                 )),
                 other => other,
             })
@@ -979,6 +966,94 @@ impl UploadQueue {
             ))
         })
     }
+}
+
+struct PublishGroup {
+    manifest: MeetingManifest,
+    month: String,
+    manifest_path: String,
+}
+
+/// Group jobs into one manifest per meeting, using the destination key and topic persisted
+/// with each job. Shared by normal publishing and by rebuilding a deleted root index.
+fn publish_groups(
+    records: &[VerifiedJob],
+    now: chrono::DateTime<chrono::Utc>,
+) -> BTreeMap<String, PublishGroup> {
+    let mut groups: BTreeMap<String, PublishGroup> = BTreeMap::new();
+    for record in records {
+        let meeting_id = meeting_identifier(record.meeting_uuid.as_deref(), &record.folder);
+        let extension = record
+            .asset
+            .path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("bin");
+        let key = record.job.destination_key.clone().unwrap_or_else(|| {
+            crate::manifest::media_path(
+                &meeting_id,
+                &record.asset.id,
+                extension,
+                record.started_at,
+                record.job.created_at,
+            )
+        });
+        let paths = metadata_paths(&meeting_id, record.started_at, record.job.created_at);
+        let file = FileRecord {
+            source_file_id: record.asset.id.clone(),
+            file_type: record.asset.kind.as_str().into(),
+            extension: extension.into(),
+            relative_path: key.clone(),
+            destination_key: key,
+            provider_file_id: record.job.provider_file_id.clone(),
+            size_bytes: record.asset.size,
+            sha256: record
+                .job
+                .content_hash
+                .clone()
+                .unwrap_or_else(|| "unknown".into()),
+            status: "completed".into(),
+            exported_at: now.to_rfc3339(),
+        };
+        let group = groups
+            .entry(paths.manifest_path.clone())
+            .or_insert_with(|| PublishGroup {
+                manifest: MeetingManifest {
+                    schema_version: 1,
+                    meeting_uuid: meeting_id.clone(),
+                    topic: Some(record.topic.clone()),
+                    start_time: record.started_at.map(|value| value.to_rfc3339()),
+                    end_time: None,
+                    duration_minutes: None,
+                    updated_at: now.to_rfc3339(),
+                    files: Vec::new(),
+                },
+                month: paths.month.clone(),
+                manifest_path: paths.manifest_path.clone(),
+            });
+        match group
+            .manifest
+            .files
+            .iter()
+            .position(|current| current.source_file_id == file.source_file_id)
+        {
+            Some(position) => {
+                let current = group.manifest.files.remove(position);
+                group
+                    .manifest
+                    .files
+                    .insert(position, merge_file(Some(current), file));
+            }
+            None => group.manifest.files.push(file),
+        }
+    }
+    for group in groups.values_mut() {
+        group
+            .manifest
+            .files
+            .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    }
+    groups
 }
 
 fn meeting_identifier(meeting_uuid: Option<&str>, folder: &std::path::Path) -> String {
@@ -1992,5 +2067,130 @@ mod tests {
                 "{failure}: the job stays verified so the next run can retry"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_deleted_index_is_rebuilt_from_every_published_meeting() {
+        let fixture = Fixture::new();
+        fixture.add_meeting(
+            "first",
+            Some("111000111"),
+            "First meeting",
+            &[("a.mp4", b"first bytes")],
+        );
+        fixture.add_meeting(
+            "second",
+            Some("222000222"),
+            "Second meeting",
+            &[("b.mp4", b"second bytes")],
+        );
+        let report = fixture.queue(fast()).run_until_idle().await.unwrap();
+        assert_eq!(report.manifested, 2);
+        let index: MonthlyIndex =
+            serde_json::from_slice(&fixture.provider.object("index.json").unwrap()).unwrap();
+        assert_eq!(index.meetings.len(), 2);
+        let stored_keys: std::collections::BTreeSet<String> = fixture
+            .jobs()
+            .into_iter()
+            .filter_map(|job| job.destination_key)
+            .collect();
+        assert_eq!(stored_keys.len(), 2);
+
+        // The index disappears, as it would if an operator removed an oversized one.
+        fixture
+            .provider
+            .objects
+            .lock()
+            .unwrap()
+            .remove("index.json");
+        fixture.add_meeting(
+            "third",
+            Some("333000333"),
+            "Third meeting",
+            &[("c.mp4", b"third bytes")],
+        );
+        let report = fixture.queue(fast()).run_until_idle().await.unwrap();
+        assert_eq!(report.manifested, 1);
+
+        let rebuilt: MonthlyIndex =
+            serde_json::from_slice(&fixture.provider.object("index.json").unwrap()).unwrap();
+        let topics: std::collections::BTreeSet<String> = rebuilt
+            .meetings
+            .iter()
+            .filter_map(|meeting| meeting.topic.clone())
+            .collect();
+        let expected: std::collections::BTreeSet<String> =
+            ["First meeting", "Second meeting", "Third meeting"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        assert_eq!(topics, expected);
+        let indexed_keys: std::collections::BTreeSet<String> = rebuilt
+            .meetings
+            .iter()
+            .flat_map(|meeting| meeting.files.iter())
+            .map(|file| file.destination_key.clone())
+            .collect();
+        assert_eq!(indexed_keys.len(), 3);
+        assert!(stored_keys.is_subset(&indexed_keys));
+        assert_eq!(
+            fixture.provider.object("README.md").unwrap(),
+            crate::manifest::DESTINATION_README.as_bytes()
+        );
+
+        // A run with nothing new still restores a deleted index from the ledger.
+        fixture
+            .provider
+            .objects
+            .lock()
+            .unwrap()
+            .remove("index.json");
+        let report = fixture.queue(fast()).run_until_idle().await.unwrap();
+        assert_eq!(report.manifested, 0);
+        let restored: MonthlyIndex =
+            serde_json::from_slice(&fixture.provider.object("index.json").unwrap()).unwrap();
+        assert_eq!(restored.meetings.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_index_is_not_rebuilt_from_scratch() {
+        let fixture = Fixture::new();
+        fixture.add_meeting(
+            "first",
+            Some("111000111"),
+            "First meeting",
+            &[("a.mp4", b"first bytes")],
+        );
+        fixture.queue(fast()).run_until_idle().await.unwrap();
+
+        let garbage = b"{ not json".to_vec();
+        fixture.provider.put_object("index.json", &garbage);
+        fixture.add_meeting(
+            "second",
+            Some("222000222"),
+            "Second meeting",
+            &[("b.mp4", b"second bytes")],
+        );
+        let error = fixture.queue(fast()).run_until_idle().await.unwrap_err();
+        for needle in ["index.json", "not valid JSON"] {
+            assert!(error.to_string().contains(needle), "{needle}: {error}");
+        }
+        assert_eq!(fixture.provider.object("index.json").unwrap(), garbage);
+        let statuses: Vec<crate::model::UploadJobStatus> =
+            fixture.jobs().into_iter().map(|job| job.status).collect();
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == crate::model::UploadJobStatus::Manifested)
+                .count(),
+            1
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == crate::model::UploadJobStatus::Verified)
+                .count(),
+            1
+        );
     }
 }
