@@ -76,7 +76,8 @@ pub trait DestinationProvider: Send + Sync {
 ```
 
 `write_small` is compile-time-guarded by `max_inline_bytes` (5 MiB by default) and is only
-for probes and metadata/manifest documents. Recording bytes MUST use
+for probes and metadata/manifest documents. `index.json` is the exception: it is checked
+against `queue::INDEX_INLINE_LIMIT` (32 MiB), the limit of the v1 index format. Recording bytes MUST use
 `begin_upload`/`put_part`/`complete_upload`. Providers return a normalizable
 transient-or-permanent error classification so the queue does not encode provider-specific
 exceptions. Multipart or resumable uploads are used where the service supports them; simple
@@ -144,7 +145,9 @@ The reusable metadata writer writes this layout:
   YYYY/MM/DD/<meeting-id>.json
 ```
 
-The root index is cumulative and organized by meeting UTC start month. The dated manifest
+The root index is cumulative and organized by meeting UTC start month. It is one JSON
+document limited to 32 MiB (roughly 60,000 files); an oversized or unparsable index stops
+publishing with an error naming the file, and is never replaced. The dated manifest
 is idempotent by stable source asset ID and records meeting metadata, relative path,
 provider object identifier, size, SHA-256, source file type, and completed status. The
 README explains the layout and duplicate-prevention fields. Existing documents are merged

@@ -21,6 +21,13 @@ use crate::CoreError;
 /// Verified jobs are published in batches of this many rows.
 const PUBLISH_BATCH: usize = 500;
 
+/// Size limit of the single `index.json` document written for a destination.
+///
+/// The v1 index format lists every meeting and file in one JSON document, so this is a
+/// format limit rather than a tuning knob. Other metadata documents keep the destination's
+/// own inline limit. See the README for the rough capacity this allows.
+pub const INDEX_INLINE_LIMIT: usize = 32 * 1024 * 1024;
+
 /// A destination that keeps reporting an offset at or behind the start of the part just sent
 /// is not storing anything. After this many such parts in a row the attempt fails (and is
 /// retried with backoff) instead of re-sending the same bytes forever.
@@ -835,13 +842,18 @@ impl UploadQueue {
             job_ids.push(record.job.id.clone());
         }
 
-        let mut index = self.read_json::<MonthlyIndex>("index.json").await?;
+        let mut index = self.read_index().await?;
         for group in groups.into_values() {
             let old = self
                 .read_json::<MeetingManifest>(&group.manifest_path)
                 .await?;
             let merged = merge_manifest(old, group.manifest);
-            self.write_json(&group.manifest_path, &merged).await?;
+            self.write_json(
+                &group.manifest_path,
+                &merged,
+                self.provider.max_inline_bytes(),
+            )
+            .await?;
             let indexed = IndexedMeeting {
                 meeting_uuid: merged.meeting_uuid.clone(),
                 topic: merged.topic.clone(),
@@ -859,7 +871,8 @@ impl UploadQueue {
             ));
         }
         if let Some(index) = index {
-            self.write_json("index.json", &index).await?;
+            self.write_json("index.json", &index, INDEX_INLINE_LIMIT)
+                .await?;
         }
         for job_id in &job_ids {
             self.ledger.mark_manifested(job_id)?;
@@ -867,12 +880,54 @@ impl UploadQueue {
         Ok(job_ids.len())
     }
 
-    async fn write_json<T: serde::Serialize>(&self, key: &str, value: &T) -> crate::Result<()> {
+    /// Write a metadata document, refusing anything larger than `limit` before touching the
+    /// destination, so an unreadable or oversized document is never replaced by a partial
+    /// one.
+    async fn write_json<T: serde::Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        limit: usize,
+    ) -> crate::Result<()> {
+        let bytes = serialize_document(value).into_bytes();
+        if bytes.len() > limit {
+            let detail = format!(
+                "{key} is {} bytes, over the {limit}-byte limit",
+                bytes.len()
+            );
+            let detail = if key == "index.json" {
+                format!(
+                    "{detail}. The v1 index format keeps every meeting in one JSON document of \
+                     at most {INDEX_INLINE_LIMIT} bytes (32 MiB); nothing was written and the \
+                     existing index.json is unchanged"
+                )
+            } else {
+                detail
+            };
+            return Err(CoreError::InvalidInput(detail));
+        }
         self.provider
-            .write_small(key, serialize_document(value).into_bytes())
+            .write_small_unchecked(key, bytes)
             .await
             .map_err(|error| CoreError::Destination(error.to_string()))?;
         Ok(())
+    }
+
+    /// Read `index.json` with the v1 format's own limit. Errors name the file and explain
+    /// the limit; a corrupt or oversized index is never treated as an empty one, and the
+    /// publish step leaves it untouched.
+    async fn read_index(&self) -> crate::Result<Option<MonthlyIndex>> {
+        self.read_json_limited::<MonthlyIndex>("index.json", INDEX_INLINE_LIMIT)
+            .await
+            .map_err(|error| match error {
+                CoreError::InvalidInput(detail) => CoreError::InvalidInput(format!(
+                    "index.json: {detail}. The v1 index format keeps every meeting in one \
+                     JSON document of at most {INDEX_INLINE_LIMIT} bytes (32 MiB), roughly \
+                     60,000 files or 15,000 four-file meetings. Fix index.json, or remove it \
+                     to have the next run rebuild it from the ledger; nothing else was changed"
+                )),
+                other => other,
+            })
     }
 
     /// Read a JSON document. `Ok(None)` means the object is confirmed missing; any read
@@ -882,6 +937,16 @@ impl UploadQueue {
         &self,
         key: &str,
     ) -> crate::Result<Option<T>> {
+        self.read_json_limited(key, self.provider.max_inline_bytes())
+            .await
+    }
+
+    /// Like [`UploadQueue::read_json`] with an explicit size limit.
+    async fn read_json_limited<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> crate::Result<Option<T>> {
         let exists = self
             .provider
             .object_exists(key)
@@ -890,7 +955,6 @@ impl UploadQueue {
         if !exists {
             return Ok(None);
         }
-        let limit = self.provider.max_inline_bytes();
         let mut bytes = Vec::new();
         loop {
             let want = 65536.min(limit + 1 - bytes.len());
@@ -945,7 +1009,7 @@ fn clean(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::MonthlyIndex;
+    use crate::manifest::{IndexedMeeting, MonthlyIndex};
     use crate::model::RecordingAsset;
     use crate::testing::MemoryProvider;
 
@@ -1700,6 +1764,118 @@ mod tests {
     }
 
     // ---- reading metadata back ---------------------------------------------------------
+
+    fn index_with_topic(topic: String) -> MonthlyIndex {
+        MonthlyIndex {
+            schema_version: 1,
+            month: Some("2026-12".into()),
+            updated_at: "now".into(),
+            meetings: vec![IndexedMeeting {
+                meeting_uuid: "m".into(),
+                topic: Some(topic),
+                start_time: None,
+                end_time: None,
+                duration_minutes: None,
+                manifest_path: "2026/12/05/m.json".into(),
+                files: Vec::new(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_just_under_the_v1_limit_is_read() {
+        let fixture = Fixture::new();
+        let queue = fixture.queue(fast());
+        // 20 MiB: larger than the old 5 MiB inline cap, well under the 32 MiB v1 limit.
+        let index = index_with_topic("x".repeat(20 * 1024 * 1024));
+        let document = crate::manifest::serialize_document(&index);
+        assert!(
+            document.len() < INDEX_INLINE_LIMIT && document.len() > 5 * 1024 * 1024,
+            "the fixture must fit only the raised cap: {}",
+            document.len()
+        );
+        fixture
+            .provider
+            .put_object("index.json", document.as_bytes());
+        let read = queue.read_index().await.unwrap().unwrap();
+        assert_eq!(read.meetings.len(), 1);
+        assert_eq!(read.meetings[0].meeting_uuid, "m");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_index_names_the_file_and_limit_and_is_left_untouched() {
+        let fixture = Fixture::new();
+        let queue = fixture.queue(fast());
+        let index = index_with_topic("x".repeat(INDEX_INLINE_LIMIT));
+        let document = crate::manifest::serialize_document(&index);
+        assert!(document.len() > INDEX_INLINE_LIMIT);
+        fixture
+            .provider
+            .put_object("index.json", document.as_bytes());
+        let error = queue.read_index().await.unwrap_err().to_string();
+        for needle in [
+            "index.json",
+            "v1 index format",
+            "33554432",
+            "nothing else was changed",
+        ] {
+            assert!(error.contains(needle), "{needle} missing from: {error}");
+        }
+        assert_eq!(
+            fixture.provider.object("index.json").unwrap(),
+            document.as_bytes(),
+            "an unreadable index must not be replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_index_names_the_file_and_parse_error_and_is_left_untouched() {
+        let fixture = Fixture::new();
+        let queue = fixture.queue(fast());
+        fixture.provider.put_object("index.json", b"{ not json");
+        let error = queue.read_index().await.unwrap_err().to_string();
+        for needle in ["index.json", "not valid JSON", "v1 index format"] {
+            assert!(error.contains(needle), "{needle} missing from: {error}");
+        }
+        assert_eq!(
+            fixture.provider.object("index.json").unwrap(),
+            b"{ not json"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_index_is_not_written_and_the_existing_one_survives() {
+        let fixture = Fixture::new();
+        let queue = fixture.queue(fast());
+        fixture.provider.put_object("index.json", b"{}");
+        let index = index_with_topic("x".repeat(INDEX_INLINE_LIMIT));
+        let error = queue
+            .write_json("index.json", &index, INDEX_INLINE_LIMIT)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("index.json") && error.contains("nothing was written"),
+            "{error}"
+        );
+        assert_eq!(fixture.provider.object("index.json").unwrap(), b"{}");
+        // Manifests keep the destination's own (smaller) inline limit.
+        let manifest = crate::manifest::MeetingManifest {
+            schema_version: 1,
+            meeting_uuid: "m".into(),
+            topic: Some("t".into()),
+            start_time: None,
+            end_time: None,
+            duration_minutes: None,
+            updated_at: "now".into(),
+            files: Vec::new(),
+        };
+        fixture.provider.inline_limit.store(16, Ordering::Relaxed);
+        assert!(queue
+            .write_json("m.json", &manifest, fixture.provider.max_inline_bytes())
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn read_json_distinguishes_missing_from_unreadable_and_corrupt() {

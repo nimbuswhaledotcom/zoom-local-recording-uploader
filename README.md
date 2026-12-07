@@ -299,6 +299,15 @@ The remote key a file was written to is stored with its job, and the manifest al
 that key. Publishing never replaces `index.json` or a manifest it could not read or parse:
 it stops with an error and leaves the job `verified` so the next run retries it.
 
+The v1 index format keeps every meeting and file in one `index.json` of at most 32 MiB
+(33554432 bytes). That is roughly 60,000 files, or about 15,000 meetings with four files
+each. An `index.json` that is larger than the limit, or that does not parse, makes
+publishing stop with an error naming the file and explaining the limit; the existing
+`index.json` is left untouched, and the verified jobs stay verified so the next run retries
+publishing once the file is fixed. Removing `index.json` is safe: the next run rebuilds it
+from the ledger. A destination that outgrows the limit needs fewer files or a separate
+destination/prefix for older months.
+
 The manifest contains source identity, remote path, size, SHA-256, timestamps, and final
 status. It is merged idempotently and never overwrites a good record with a partial one.
 
