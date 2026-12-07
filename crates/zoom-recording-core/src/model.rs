@@ -86,6 +86,9 @@ pub struct UploadJob {
     pub bytes_uploaded: u64,
     pub content_hash: Option<String>,
     pub provider_file_id: Option<String>,
+    /// Remote key the bytes were written to, fixed when the upload first starts.
+    #[serde(default)]
+    pub destination_key: Option<String>,
     pub last_error: Option<String>,
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,

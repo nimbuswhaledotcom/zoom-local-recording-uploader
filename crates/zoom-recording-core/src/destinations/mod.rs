@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_INLINE_LIMIT: usize = 5 * 1024 * 1024;
 
+/// Default read size used when verifying remote objects.
+pub const DEFAULT_READ_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DestinationFailure {
     #[error("transient destination failure: {0}")]
@@ -57,6 +60,24 @@ pub struct UploadedPart {
     pub identifier: Option<String>,
 }
 
+/// Classify an HTTP error status.
+///
+/// Timeouts (408), throttling (429) and server errors (5xx) are worth retrying. Any other
+/// 4xx response, including authentication and authorization failures, will fail the same
+/// way every time, so it is permanent.
+pub(crate) fn failure_for_status(
+    status: reqwest::StatusCode,
+    context: impl std::fmt::Display,
+) -> DestinationFailure {
+    let code = status.as_u16();
+    let message = format!("{context}: HTTP {code}");
+    if code == 408 || code == 429 || code >= 500 {
+        DestinationFailure::Transient(message)
+    } else {
+        DestinationFailure::Permanent(message)
+    }
+}
+
 /// Opaque per-upload state. Providers may use `state` for resumable URLs or multipart IDs.
 #[derive(Debug, Clone)]
 pub struct UploadSession {
@@ -74,6 +95,17 @@ pub trait DestinationProvider: Send + Sync {
     /// Maximum payload accepted by `write_small`; larger data must use the streaming API.
     fn max_inline_bytes(&self) -> usize {
         DEFAULT_INLINE_LIMIT
+    }
+
+    /// Every chunk passed to `put_part` except the last must be a multiple of this size.
+    fn part_alignment(&self) -> usize {
+        1
+    }
+
+    /// Preferred size of one `read_range` call when verifying; larger values mean fewer
+    /// requests against rate-limited APIs.
+    fn preferred_read_bytes(&self) -> usize {
+        DEFAULT_READ_BYTES
     }
 
     /// Write a temporary probe object, read it, and remove it.
@@ -124,6 +156,19 @@ pub trait DestinationProvider: Send + Sync {
     async fn complete_upload(&self, session: UploadSession) -> DestinationResult<PutResult>;
 
     async fn delete(&self, key: &str) -> DestinationResult<()>;
+
+    /// Release resources held by an upload that will not be completed, for example by
+    /// aborting a multipart upload so the service does not keep (and bill for) its parts.
+    /// Providers that can resume a partial upload may keep it. The default does nothing.
+    async fn abort_upload(&self, _session: UploadSession) -> DestinationResult<()> {
+        Ok(())
+    }
+
+    /// Size in bytes of the stored object, or `None` when it does not exist or the provider
+    /// cannot tell. Used to reject size mismatches without downloading the object.
+    async fn remote_size(&self, _key: &str) -> DestinationResult<Option<u64>> {
+        Ok(None)
+    }
 }
 
 /// Checked helper for callers holding a trait object.
@@ -133,4 +178,28 @@ pub async fn write_small_checked<P: DestinationProvider + ?Sized>(
     bytes: Vec<u8>,
 ) -> DestinationResult<PutResult> {
     provider.write_small(key, bytes).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn status_classification_retries_only_what_can_succeed_later() {
+        for code in [408_u16, 429, 500, 502, 503, 504] {
+            let failure = failure_for_status(StatusCode::from_u16(code).unwrap(), "op");
+            assert!(
+                matches!(failure, DestinationFailure::Transient(_)),
+                "{code} should be transient"
+            );
+        }
+        for code in [400_u16, 401, 403, 404, 409, 410, 416, 422] {
+            let failure = failure_for_status(StatusCode::from_u16(code).unwrap(), "op");
+            assert!(
+                matches!(failure, DestinationFailure::Permanent(_)),
+                "{code} should be permanent"
+            );
+        }
+    }
 }

@@ -14,6 +14,9 @@ pub mod manifest;
 pub mod model;
 pub mod queue;
 
+#[cfg(test)]
+pub(crate) mod testing;
+
 pub use destinations::{DestinationProvider, DestinationResult};
 pub use discovery::{discover_recordings, DiscoveryConfig};
 pub use error::{CoreError, Result};

@@ -5288,6 +5288,7 @@ dependencies = [
  "keyring",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "zoom-recording-core",
 ]

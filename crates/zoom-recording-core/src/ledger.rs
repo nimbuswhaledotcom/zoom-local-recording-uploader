@@ -9,6 +9,9 @@ use crate::{CoreError, Result};
 
 pub const MAX_ATTEMPTS_RETAINED_PER_JOB: usize = 50;
 
+/// How long a statement waits for another connection's lock before failing.
+const BUSY_TIMEOUT_SECONDS: u64 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DestinationConfig {
     pub id: String,
@@ -31,6 +34,8 @@ pub struct QueuedAsset {
     pub meeting_path: PathBuf,
     pub meeting_uuid: Option<String>,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Topic recorded for the meeting at discovery time.
+    pub topic: String,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +45,8 @@ pub struct VerifiedJob {
     pub folder: PathBuf,
     pub meeting_uuid: Option<String>,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Topic recorded for the meeting at discovery time.
+    pub topic: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +79,9 @@ impl Ledger {
             }
         }
         let connection = Connection::open(path).map_err(connection_error)?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(BUSY_TIMEOUT_SECONDS))
+            .map_err(connection_error)?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(connection_error)?;
@@ -139,6 +149,7 @@ impl Ledger {
                 bytes_uploaded INTEGER NOT NULL DEFAULT 0,
                 content_hash TEXT,
                 provider_file_id TEXT,
+                destination_key TEXT,
                 last_error TEXT,
                 next_attempt_at TEXT,
                 created_at TEXT NOT NULL,
@@ -159,6 +170,22 @@ impl Ledger {
             CREATE INDEX IF NOT EXISTS attempts_job_idx ON attempts(job_id, id);
             "#,
         )?;
+        // Ledgers created before `destination_key` existed need the column added.
+        let has_key = {
+            let mut statement = connection.prepare("PRAGMA table_info(upload_jobs)")?;
+            let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for name in names {
+                found |= name? == "destination_key";
+            }
+            found
+        };
+        if !has_key {
+            connection.execute(
+                "ALTER TABLE upload_jobs ADD COLUMN destination_key TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -297,6 +324,98 @@ impl Ledger {
         Ok(count)
     }
 
+    /// Queue the given discovered assets (matched by path and fingerprint) for a destination.
+    ///
+    /// Only assets that are ready and have no job for this destination yet are queued, so
+    /// re-running with the same assets never creates duplicates.
+    pub fn enqueue_assets(&self, destination_id: &str, assets: &[RecordingAsset]) -> Result<usize> {
+        let mut connection = self.connection.lock().map_err(|_| poisoned())?;
+        let transaction = connection.transaction().map_err(connection_error)?;
+        let now = Utc::now().to_rfc3339();
+        let mut count = 0;
+        for asset in assets {
+            count += transaction
+                .execute(
+                    r#"INSERT OR IGNORE INTO upload_jobs(
+                         id,destination_id,asset_id,fingerprint,status,attempts,bytes_uploaded,
+                         content_hash,last_error,next_attempt_at,created_at,updated_at)
+                       SELECT
+                         lower(hex(randomblob(16))),?1,a.id,a.fingerprint,'queued',0,0,NULL,NULL,NULL,?2,?2
+                       FROM assets a
+                       WHERE a.ready=1 AND a.path=?3 AND a.fingerprint=?4
+                         AND NOT EXISTS (
+                           SELECT 1 FROM upload_jobs j
+                           WHERE j.destination_id=?1 AND j.asset_id=a.id
+                         )"#,
+                    params![
+                        destination_id,
+                        now,
+                        asset.path.to_string_lossy(),
+                        asset.fingerprint
+                    ],
+                )
+                .map_err(connection_error)?;
+        }
+        transaction.commit().map_err(connection_error)?;
+        Ok(count)
+    }
+
+    /// Return jobs left `uploading` or `paused` by an interrupted run to the queue.
+    ///
+    /// Call this once when a queue starts, not on every claim, so jobs another worker is
+    /// actively transferring are never taken over. `stale_after` limits recovery to jobs
+    /// untouched for that long; pass `Duration::zero()` when this is the only process using
+    /// the ledger.
+    pub fn recover_interrupted(
+        &self,
+        destination_id: &str,
+        stale_after: Duration,
+    ) -> Result<usize> {
+        let connection = self.connection.lock().map_err(|_| poisoned())?;
+        let now = Utc::now();
+        let cutoff = (now - stale_after).to_rfc3339();
+        connection
+            .execute(
+                "UPDATE upload_jobs SET status='queued',updated_at=?1
+                 WHERE destination_id=?2 AND status IN ('uploading','paused') AND updated_at<=?3",
+                params![now.to_rfc3339(), destination_id, cutoff],
+            )
+            .map_err(connection_error)
+    }
+
+    /// Earliest time a failed job becomes eligible for another attempt, if any.
+    pub fn next_retry_at(
+        &self,
+        destination_id: &str,
+        max_attempts: u32,
+    ) -> Result<Option<chrono::DateTime<Utc>>> {
+        let connection = self.connection.lock().map_err(|_| poisoned())?;
+        let next: Option<String> = connection
+            .query_row(
+                "SELECT min(next_attempt_at) FROM upload_jobs
+                 WHERE destination_id=?1 AND status='failed' AND attempts<?2
+                   AND next_attempt_at IS NOT NULL",
+                params![destination_id, max_attempts as i64],
+                |row| row.get(0),
+            )
+            .map_err(connection_error)?;
+        Ok(next
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
+            .map(|value| value.with_timezone(&Utc)))
+    }
+
+    /// Remember where a job's bytes are stored so metadata always matches the real object.
+    pub fn set_destination_key(&self, job_id: &str, key: &str) -> Result<()> {
+        let connection = self.connection.lock().map_err(|_| poisoned())?;
+        connection
+            .execute(
+                "UPDATE upload_jobs SET destination_key=?1 WHERE id=?2",
+                params![key, job_id],
+            )
+            .map_err(connection_error)?;
+        Ok(())
+    }
+
     pub fn claim_due_jobs(
         &self,
         destination_id: &str,
@@ -308,13 +427,6 @@ impl Ledger {
         let now = Utc::now().to_rfc3339();
         transaction
             .execute(
-                "UPDATE upload_jobs SET status='queued',updated_at=?1
-                 WHERE destination_id=?2 AND status='uploading'",
-                params![now, destination_id],
-            )
-            .map_err(connection_error)?;
-        transaction
-            .execute(
                 r#"UPDATE upload_jobs SET status='queued',updated_at=?1
                    WHERE destination_id=?3
                      AND status='failed'
@@ -324,113 +436,57 @@ impl Ledger {
                 params![now, max_attempts as i64, destination_id],
             )
             .map_err(connection_error)?;
-        struct RawJob(
-            UploadJob,
-            RecordingAsset,
-            String,
-            Option<String>,
-            Option<String>,
-        );
         let mut jobs = {
             let mut statement = transaction
-                .prepare(
-                    r#"SELECT
-                     j.id,j.destination_id,j.asset_id,j.fingerprint,j.status,j.attempts,
-                     j.bytes_uploaded,j.content_hash,j.provider_file_id,j.last_error,
-                     j.next_attempt_at,j.created_at,j.updated_at,
-                     a.id,a.meeting_id,a.path,a.file_name,a.kind,a.size,a.modified_at,a.fingerprint,a.ready,
-                     m.folder,m.zoom_meeting_id,m.started_at
-                   FROM upload_jobs j
-                   JOIN assets a ON a.id=j.asset_id
-                   JOIN meetings m ON m.id=a.meeting_id
-                   WHERE j.status='queued' AND j.destination_id=?2
-                   ORDER BY j.created_at
-                    LIMIT ?1"#,
-                )
+                .prepare(&format!(
+                    "{JOB_SELECT} WHERE j.status='queued' AND j.destination_id=?2
+                     ORDER BY j.created_at LIMIT ?1"
+                ))
                 .map_err(connection_error)?;
             let rows = statement
-                .query_map(params![limit as i64, destination_id], |row| {
-                    let next_attempt: Option<String> = row.get(10)?;
-                    Ok(RawJob(
-                        UploadJob {
-                            id: row.get(0)?,
-                            destination_id: row.get(1)?,
-                            asset_id: row.get(2)?,
-                            fingerprint: row.get(3)?,
-                            status: parse_status(&row.get::<_, String>(4)?),
-                            attempts: row.get::<_, i64>(5)? as u32,
-                            bytes_uploaded: row.get::<_, i64>(6)? as u64,
-                            content_hash: row.get(7)?,
-                            provider_file_id: row.get(8)?,
-                            last_error: row.get(9)?,
-                            next_attempt_at: next_attempt
-                                .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-                                .map(|value| value.with_timezone(&Utc)),
-                            created_at: chrono::DateTime::parse_from_rfc3339(
-                                &row.get::<_, String>(11)?,
-                            )
-                            .map_err(|error| {
-                                rusqlite::Error::InvalidParameterName(error.to_string())
-                            })?
-                            .with_timezone(&Utc),
-                            updated_at: chrono::DateTime::parse_from_rfc3339(
-                                &row.get::<_, String>(12)?,
-                            )
-                            .map_err(|error| {
-                                rusqlite::Error::InvalidParameterName(error.to_string())
-                            })?
-                            .with_timezone(&Utc),
-                        },
-                        RecordingAsset {
-                            id: row.get(13)?,
-                            meeting_id: row.get(14)?,
-                            path: PathBuf::from(row.get::<_, String>(15)?),
-                            file_name: row.get(16)?,
-                            kind: parse_kind(&row.get::<_, String>(17)?),
-                            size: row.get::<_, i64>(18)? as u64,
-                            modified_at: row
-                                .get::<_, Option<String>>(19)?
-                                .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-                                .map(|value| value.with_timezone(&Utc)),
-                            fingerprint: row.get(20)?,
-                            ready: row.get::<_, i64>(21)? == 1,
-                        },
-                        row.get::<_, String>(22)?,
-                        row.get(23)?,
-                        row.get(24)?,
-                    ))
-                })
+                .query_map(params![limit as i64, destination_id], map_job_row)
                 .map_err(connection_error)?;
             rows.collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(connection_error)?
         };
         for job in &mut jobs {
-            job.0.status = UploadJobStatus::Uploading;
+            job.job.status = UploadJobStatus::Uploading;
             transaction
                 .execute(
                     "UPDATE upload_jobs SET status='uploading',updated_at=?1 WHERE id=?2",
-                    params![Utc::now().to_rfc3339(), job.0.id],
+                    params![Utc::now().to_rfc3339(), job.job.id],
                 )
                 .map_err(connection_error)?;
         }
         transaction.commit().map_err(connection_error)?;
         Ok(jobs
             .into_iter()
-            .map(
-                |RawJob(job, asset, meeting_path, meeting_uuid, started_at)| {
-                    let started_at = started_at
-                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-                        .map(|value| value.with_timezone(&Utc));
-                    QueuedAsset {
-                        job,
-                        asset,
-                        meeting_path: PathBuf::from(meeting_path),
-                        meeting_uuid,
-                        started_at,
-                    }
-                },
-            )
+            .map(|row| QueuedAsset {
+                job: row.job,
+                asset: row.asset,
+                meeting_path: row.folder,
+                meeting_uuid: row.zoom_meeting_id,
+                started_at: row.started_at,
+                topic: row.topic,
+            })
             .collect())
+    }
+
+    /// Every job for a destination, oldest first.
+    pub fn jobs(&self, destination_id: &str) -> Result<Vec<UploadJob>> {
+        let connection = self.connection.lock().map_err(|_| poisoned())?;
+        let mut statement = connection
+            .prepare(&format!(
+                "{JOB_SELECT} WHERE j.destination_id=?1 ORDER BY j.created_at, j.id"
+            ))
+            .map_err(connection_error)?;
+        let rows = statement
+            .query_map(params![destination_id], map_job_row)
+            .map_err(connection_error)?;
+        let rows = rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(connection_error)?;
+        Ok(rows.into_iter().map(|row| row.job).collect())
     }
 
     pub fn job_bytes_uploaded(&self, job_id: &str) -> Result<u64> {
@@ -574,73 +630,93 @@ impl Ledger {
     pub fn verified_jobs(&self, destination_id: &str, limit: usize) -> Result<Vec<VerifiedJob>> {
         let connection = self.connection.lock().map_err(|_| poisoned())?;
         let mut statement = connection
-            .prepare(
-                r#"SELECT j.id,j.destination_id,j.asset_id,j.fingerprint,j.status,j.attempts,
-                          j.bytes_uploaded,j.content_hash,j.provider_file_id,j.last_error,
-                          j.next_attempt_at,j.created_at,j.updated_at,
-                          a.id,a.meeting_id,a.path,a.file_name,a.kind,a.size,a.modified_at,a.fingerprint,a.ready,
-                          m.folder,m.zoom_meeting_id,m.started_at
-                   FROM upload_jobs j
-                   JOIN assets a ON a.id=j.asset_id
-                   JOIN meetings m ON m.id=a.meeting_id
-                   WHERE j.status='verified' AND j.destination_id=?1
-                   LIMIT ?2"#,
-            )
+            .prepare(&format!(
+                "{JOB_SELECT} WHERE j.status='verified' AND j.destination_id=?1
+                 ORDER BY j.created_at LIMIT ?2"
+            ))
             .map_err(connection_error)?;
         let rows = statement
-            .query_map(params![destination_id, limit as i64], |row| {
-                let next_attempt: Option<String> = row.get(10)?;
-                let job = UploadJob {
-                    id: row.get(0)?,
-                    destination_id: row.get(1)?,
-                    asset_id: row.get(2)?,
-                    fingerprint: row.get(3)?,
-                    status: parse_status(&row.get::<_, String>(4)?),
-                    attempts: row.get::<_, i64>(5)? as u32,
-                    bytes_uploaded: row.get::<_, i64>(6)? as u64,
-                    content_hash: row.get(7)?,
-                    provider_file_id: row.get(8)?,
-                    last_error: row.get(9)?,
-                    next_attempt_at: next_attempt
-                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-                        .map(|value| value.with_timezone(&Utc)),
-                    created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(11)?)
-                        .unwrap_or_else(|_| Utc::now().into())
-                        .with_timezone(&Utc),
-                    updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(12)?)
-                        .unwrap_or_else(|_| Utc::now().into())
-                        .with_timezone(&Utc),
-                };
-                let asset = RecordingAsset {
-                    id: row.get(13)?,
-                    meeting_id: row.get(14)?,
-                    path: PathBuf::from(row.get::<_, String>(15)?),
-                    file_name: row.get(16)?,
-                    kind: parse_kind(&row.get::<_, String>(17)?),
-                    size: row.get::<_, i64>(18)? as u64,
-                    modified_at: row
-                        .get::<_, Option<String>>(19)?
-                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-                        .map(|value| value.with_timezone(&Utc)),
-                    fingerprint: row.get(20)?,
-                    ready: row.get::<_, i64>(21)? == 1,
-                };
-                let meeting_uuid: Option<String> = row.get(23)?;
-                let started_at: Option<String> = row.get(24)?;
-                Ok(VerifiedJob {
-                    job,
-                    asset,
-                    folder: PathBuf::from(row.get::<_, String>(22)?),
-                    meeting_uuid,
-                    started_at: started_at
-                        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
-                        .map(|value| value.with_timezone(&Utc)),
-                })
-            })
+            .query_map(params![destination_id, limit as i64], map_job_row)
             .map_err(connection_error)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(connection_error)
+        let rows = rows
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(connection_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| VerifiedJob {
+                job: row.job,
+                asset: row.asset,
+                folder: row.folder,
+                meeting_uuid: row.zoom_meeting_id,
+                started_at: row.started_at,
+                topic: row.topic,
+            })
+            .collect())
     }
+}
+
+/// Columns shared by every query that loads a job together with its asset and meeting.
+const JOB_SELECT: &str = r#"SELECT
+    j.id,j.destination_id,j.asset_id,j.fingerprint,j.status,j.attempts,
+    j.bytes_uploaded,j.content_hash,j.provider_file_id,j.last_error,
+    j.next_attempt_at,j.created_at,j.updated_at,j.destination_key,
+    a.id,a.meeting_id,a.path,a.file_name,a.kind,a.size,a.modified_at,a.fingerprint,a.ready,
+    m.folder,m.zoom_meeting_id,m.started_at,m.topic
+  FROM upload_jobs j
+  JOIN assets a ON a.id=j.asset_id
+  JOIN meetings m ON m.id=a.meeting_id"#;
+
+struct JobRow {
+    job: UploadJob,
+    asset: RecordingAsset,
+    folder: PathBuf,
+    zoom_meeting_id: Option<String>,
+    started_at: Option<chrono::DateTime<Utc>>,
+    topic: String,
+}
+
+fn parse_time(value: Option<String>) -> Option<chrono::DateTime<Utc>> {
+    value
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(&value).ok())
+        .map(|value| value.with_timezone(&Utc))
+}
+
+fn map_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+    let job = UploadJob {
+        id: row.get(0)?,
+        destination_id: row.get(1)?,
+        asset_id: row.get(2)?,
+        fingerprint: row.get(3)?,
+        status: parse_status(&row.get::<_, String>(4)?),
+        attempts: row.get::<_, i64>(5)? as u32,
+        bytes_uploaded: row.get::<_, i64>(6)? as u64,
+        content_hash: row.get(7)?,
+        provider_file_id: row.get(8)?,
+        last_error: row.get(9)?,
+        next_attempt_at: parse_time(row.get(10)?),
+        created_at: parse_time(Some(row.get(11)?)).unwrap_or_else(Utc::now),
+        updated_at: parse_time(Some(row.get(12)?)).unwrap_or_else(Utc::now),
+        destination_key: row.get(13)?,
+    };
+    let asset = RecordingAsset {
+        id: row.get(14)?,
+        meeting_id: row.get(15)?,
+        path: PathBuf::from(row.get::<_, String>(16)?),
+        file_name: row.get(17)?,
+        kind: parse_kind(&row.get::<_, String>(18)?),
+        size: row.get::<_, i64>(19)? as u64,
+        modified_at: parse_time(row.get(20)?),
+        fingerprint: row.get(21)?,
+        ready: row.get::<_, i64>(22)? == 1,
+    };
+    Ok(JobRow {
+        job,
+        asset,
+        folder: PathBuf::from(row.get::<_, String>(23)?),
+        zoom_meeting_id: row.get(24)?,
+        started_at: parse_time(row.get(25)?),
+        topic: row.get(26)?,
+    })
 }
 
 fn parse_status(value: &str) -> UploadJobStatus {
@@ -792,6 +868,188 @@ mod tests {
         assert_eq!(retried.len(), 1);
         assert_eq!(retried[0].job.id, retry_job);
         Ok(())
+    }
+
+    fn two_asset_meeting(ledger: &Ledger, destination: &str) -> Vec<RecordingAsset> {
+        let meeting_id = uuid::Uuid::new_v4().to_string();
+        let assets: Vec<RecordingAsset> = ["a", "b"]
+            .iter()
+            .map(|name| {
+                let mut recording = asset(&meeting_id);
+                recording.path = PathBuf::from(format!("/tmp/{name}.mp4"));
+                recording.fingerprint = format!("fp-{name}");
+                recording
+            })
+            .collect();
+        ledger
+            .upsert_destination(&DestinationConfig {
+                id: destination.into(),
+                name: destination.into(),
+                kind: "local".into(),
+                concurrency: 1,
+                config: serde_json::json!({}),
+            })
+            .unwrap();
+        ledger
+            .record_discovery(&[MeetingRecord {
+                id: meeting_id,
+                meeting_id: Some("42".into()),
+                topic: "Planning".into(),
+                started_at: None,
+                folder: PathBuf::from("/tmp/planning"),
+                assets: assets.clone(),
+            }])
+            .unwrap();
+        assets
+    }
+
+    #[test]
+    fn enqueue_assets_queues_only_the_given_ready_assets_once() -> Result<()> {
+        let ledger = Ledger::in_memory()?;
+        let assets = two_asset_meeting(&ledger, "dest");
+        // Only the first asset is selected; the second was discovered but not chosen.
+        assert_eq!(ledger.enqueue_assets("dest", &assets[..1])?, 1);
+        assert_eq!(
+            ledger.enqueue_assets("dest", &assets[..1])?,
+            0,
+            "no duplicate job"
+        );
+        let jobs = ledger.jobs("dest")?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].fingerprint, "fp-a");
+        // A different destination gets its own job for the same asset.
+        two_asset_meeting_destination(&ledger, "other");
+        assert_eq!(ledger.enqueue_assets("other", &assets[..1])?, 1);
+        assert_eq!(ledger.jobs("dest")?.len(), 1);
+        Ok(())
+    }
+
+    fn two_asset_meeting_destination(ledger: &Ledger, id: &str) {
+        ledger
+            .upsert_destination(&DestinationConfig {
+                id: id.into(),
+                name: id.into(),
+                kind: "local".into(),
+                concurrency: 1,
+                config: serde_json::json!({}),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn claiming_never_takes_over_jobs_that_are_already_uploading() -> Result<()> {
+        let ledger = Ledger::in_memory()?;
+        let assets = two_asset_meeting(&ledger, "dest");
+        ledger.enqueue_assets("dest", &assets)?;
+        assert_eq!(ledger.claim_due_jobs("dest", 10, 8)?.len(), 2);
+        // Both are now in flight; a second claim (as a concurrent worker would make) is empty.
+        assert!(ledger.claim_due_jobs("dest", 10, 8)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recover_interrupted_requeues_uploading_and_paused_jobs_per_destination() -> Result<()> {
+        let ledger = Ledger::in_memory()?;
+        let assets = two_asset_meeting(&ledger, "dest");
+        two_asset_meeting_destination(&ledger, "other");
+        ledger.enqueue_assets("dest", &assets)?;
+        ledger.enqueue_assets("other", &assets)?;
+        let claimed = ledger.claim_due_jobs("dest", 10, 8)?;
+        ledger.set_job_status(&claimed[1].job.id, UploadJobStatus::Paused)?;
+        ledger.claim_due_jobs("other", 10, 8)?;
+
+        // A job touched moments ago is not stale yet.
+        assert_eq!(ledger.recover_interrupted("dest", Duration::hours(1))?, 0);
+        assert_eq!(ledger.recover_interrupted("dest", Duration::zero())?, 2);
+        // The other destination's in-flight jobs were left alone.
+        assert!(ledger.claim_due_jobs("other", 10, 8)?.is_empty());
+        assert_eq!(ledger.claim_due_jobs("dest", 10, 8)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn next_retry_at_reports_only_jobs_that_can_still_retry() -> Result<()> {
+        let ledger = Ledger::in_memory()?;
+        let assets = two_asset_meeting(&ledger, "dest");
+        ledger.enqueue_assets("dest", &assets)?;
+        let claimed = ledger.claim_due_jobs("dest", 10, 8)?;
+        assert!(ledger.next_retry_at("dest", 8)?.is_none());
+        ledger.fail_job(&claimed[0].job.id, "permanent", None, 0)?;
+        assert!(ledger.next_retry_at("dest", 8)?.is_none());
+        ledger.fail_job(&claimed[1].job.id, "later", Some(Duration::seconds(90)), 0)?;
+        let at = ledger.next_retry_at("dest", 8)?.unwrap();
+        assert!(at > Utc::now() + Duration::seconds(60));
+        // Once the attempt budget is spent the job no longer counts as pending.
+        assert!(ledger.next_retry_at("dest", 1)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn destination_key_and_topic_round_trip() -> Result<()> {
+        let ledger = Ledger::in_memory()?;
+        let assets = two_asset_meeting(&ledger, "dest");
+        ledger.enqueue_assets("dest", &assets[..1])?;
+        let claimed = ledger.claim_due_jobs("dest", 10, 8)?;
+        assert_eq!(claimed[0].topic, "Planning");
+        assert!(claimed[0].job.destination_key.is_none());
+        ledger.set_destination_key(&claimed[0].job.id, "2026/12/05/42-abc.mp4")?;
+        ledger.mark_verified(&claimed[0].job.id, "hash")?;
+        let verified = ledger.verified_jobs("dest", 10)?;
+        assert_eq!(verified[0].topic, "Planning");
+        assert_eq!(
+            verified[0].job.destination_key.as_deref(),
+            Some("2026/12/05/42-abc.mp4")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ledger_created_before_destination_keys_is_upgraded_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ledger.sqlite3");
+        {
+            // The job table as it was before `destination_key` existed.
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    r#"CREATE TABLE upload_jobs (
+                         id TEXT PRIMARY KEY, destination_id TEXT NOT NULL, asset_id TEXT NOT NULL,
+                         fingerprint TEXT NOT NULL, status TEXT NOT NULL,
+                         attempts INTEGER NOT NULL DEFAULT 0, bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+                         content_hash TEXT, provider_file_id TEXT, last_error TEXT, next_attempt_at TEXT,
+                         created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                         UNIQUE(destination_id, fingerprint));
+                       INSERT INTO upload_jobs VALUES
+                         ('old','d','a','fp','manifested',1,5,'h',NULL,NULL,NULL,'t','t');"#,
+                )
+                .unwrap();
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        ledger.set_destination_key("old", "k").unwrap();
+        let connection = ledger.connection.lock().unwrap();
+        let key: String = connection
+            .query_row(
+                "SELECT destination_key FROM upload_jobs WHERE id='old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(key, "k");
+        drop(connection);
+        // Reopening an already upgraded ledger must not try to add the column again.
+        drop(ledger);
+        Ledger::open(&path).unwrap();
+    }
+
+    #[test]
+    fn open_waits_for_locks_instead_of_failing_immediately() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(directory.path().join("ledger.sqlite3")).unwrap();
+        let connection = ledger.connection.lock().unwrap();
+        let timeout: i64 = connection
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, (BUSY_TIMEOUT_SECONDS * 1000) as i64);
     }
 
     fn connection_execute(ledger: &Ledger, sql: &str) -> Result<()> {
