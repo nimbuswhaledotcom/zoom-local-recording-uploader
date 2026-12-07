@@ -14,6 +14,7 @@ use zoom_recording_core::queue::{QueueLimits, UploadQueue};
 use zoom_recording_core::{CoreError, RunReport};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UploadRequest {
     #[serde(default)]
     pub discovery: DiscoveryConfig,
@@ -138,10 +139,50 @@ mod tests {
     }
 
     #[test]
+    fn a_misspelled_key_is_an_error_instead_of_silently_using_defaults() {
+        let destination = r#""destination": {"id": "p", "name": "P", "kind": "local",
+                                              "config": {"root": "/archive"}}"#;
+        let parse = |extra: &str| {
+            serde_json::from_str::<UploadRequest>(&format!("{{{destination}{extra}}}"))
+        };
+        assert!(parse("").is_ok());
+        // Top level, limits and discovery each reject an unknown key and name it.
+        for (extra, key) in [
+            (r#", "limit": {"max_attempts": 3}"#, "limit"),
+            (r#", "limits": {"max_attempt": 3}"#, "max_attempt"),
+            (r#", "limits": {"chunk_byte": 1}"#, "chunk_byte"),
+            (
+                r#", "discovery": {"stability_second": 1}"#,
+                "stability_second",
+            ),
+        ] {
+            let error = parse(extra).unwrap_err().to_string();
+            assert!(
+                error.contains("unknown field") && error.contains(key),
+                "{error}"
+            );
+        }
+        // Every documented key is still accepted.
+        assert!(parse(
+            r#", "discovery": {"roots": ["/z"], "artifact_patterns": ["x$"], "stability_seconds": 1, "max_depth": 2},
+                 "selected": ["/z/a.mp4"], "ledger_path": "/l.sqlite3",
+                 "limits": {"max_attempts": 1, "base_retry_seconds": 1, "max_retry_seconds": 2,
+                            "chunk_bytes": 1024, "global_concurrency": 1, "bytes_per_second": 100}"#
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn zero_chunk_bytes_is_rejected() {
         let limits: QueueLimits = serde_json::from_str(r#"{"chunk_bytes": 0}"#).unwrap();
         assert!(limits.validate().is_err());
         assert!(QueueLimits::default().validate().is_ok());
+        let huge: QueueLimits =
+            serde_json::from_str(r#"{"chunk_bytes": 18446744073709551615}"#).unwrap();
+        assert!(
+            huge.validate().is_err(),
+            "an unbounded part buffer is refused"
+        );
     }
 
     fn media_files(root: &std::path::Path) -> Vec<String> {

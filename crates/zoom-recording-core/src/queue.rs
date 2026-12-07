@@ -26,8 +26,13 @@ const PUBLISH_BATCH: usize = 500;
 /// retried with backoff) instead of re-sending the same bytes forever.
 const MAX_STALLED_PARTS: u32 = 5;
 
+/// Largest `chunk_bytes` accepted. Each concurrent upload holds one part-sized buffer, so an
+/// unbounded value would allocate without limit (and can overflow when rounded to the
+/// destination's part alignment).
+pub const MAX_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct QueueLimits {
     pub max_attempts: u32,
     pub base_retry_seconds: u64,
@@ -51,12 +56,29 @@ impl Default for QueueLimits {
 }
 
 impl QueueLimits {
-    /// Reject limits that would make the queue spin or send empty parts.
+    /// Reject limits that would make the queue spin, send empty parts, or allocate absurd
+    /// buffers.
     pub fn validate(&self) -> crate::Result<()> {
         if self.chunk_bytes == 0 {
             return Err(CoreError::InvalidInput("chunk_bytes must be > 0".into()));
         }
+        if self.chunk_bytes > MAX_CHUNK_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "chunk_bytes must be at most {MAX_CHUNK_BYTES} (256 MiB), got {}",
+                self.chunk_bytes
+            )));
+        }
         Ok(())
+    }
+
+    /// `chunk_bytes` rounded up to a multiple of `alignment`, or `None` if that does not
+    /// fit in memory sensibly (a nonsensical provider alignment or an overflow).
+    fn aligned_part_bytes(&self, alignment: usize) -> Option<usize> {
+        let alignment = alignment.max(1);
+        if alignment > MAX_CHUNK_BYTES {
+            return None;
+        }
+        self.chunk_bytes.div_ceil(alignment).checked_mul(alignment)
     }
 }
 
@@ -339,8 +361,25 @@ impl UploadQueue {
             Ok(value) => value,
             Err(error) => return self.fail_destination(job_id, error, offset, started).await,
         };
-        let alignment = self.provider.part_alignment().max(1);
-        let part_bytes = self.limits.chunk_bytes.div_ceil(alignment) * alignment;
+        let Some(part_bytes) = self
+            .limits
+            .aligned_part_bytes(self.provider.part_alignment())
+        else {
+            self.abort(session).await;
+            return self
+                .fail(
+                    job_id,
+                    &format!(
+                        "chunk_bytes {} cannot be aligned to the destination's part size {}",
+                        self.limits.chunk_bytes,
+                        self.provider.part_alignment()
+                    ),
+                    false,
+                    0,
+                    started,
+                )
+                .await;
+        };
 
         let mut position = session.next_offset;
         if position > size {
@@ -1418,6 +1457,41 @@ mod tests {
         let job = fixture.jobs().remove(0);
         assert_eq!(job.attempts, 1);
         assert!(job.next_attempt_at.is_none());
+    }
+
+    #[test]
+    fn chunk_bytes_is_capped_and_alignment_cannot_overflow() {
+        let limits = |chunk_bytes| QueueLimits {
+            chunk_bytes,
+            ..Default::default()
+        };
+        assert!(limits(MAX_CHUNK_BYTES).validate().is_ok());
+        assert!(limits(MAX_CHUNK_BYTES + 1).validate().is_err());
+        let error = limits(usize::MAX).validate().unwrap_err().to_string();
+        assert!(error.contains("chunk_bytes"), "{error}");
+        // Rounding to the alignment uses checked arithmetic and refuses absurd alignments.
+        assert_eq!(limits(100).aligned_part_bytes(64), Some(128));
+        assert_eq!(limits(100).aligned_part_bytes(0), Some(100));
+        assert_eq!(limits(100).aligned_part_bytes(1 << 62), None);
+        assert_eq!(limits(100).aligned_part_bytes(usize::MAX), None);
+        assert_eq!(
+            limits(MAX_CHUNK_BYTES).aligned_part_bytes(MAX_CHUNK_BYTES),
+            Some(MAX_CHUNK_BYTES)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_nonsensical_part_alignment_fails_the_job_instead_of_allocating() {
+        let fixture = Fixture::new();
+        fixture.add_meeting("m", Some("1"), "T", &[("a.mp4", b"0123456789")]);
+        fixture.provider.alignment.store(1 << 62, Ordering::Relaxed);
+        let report = fixture.queue(fast()).run_until_idle().await.unwrap();
+        assert_eq!((report.failed, report.verified), (1, 0));
+        let job = fixture.jobs().remove(0);
+        assert!(job.last_error.unwrap().contains("cannot be aligned"));
+        assert!(job.next_attempt_at.is_none(), "a permanent failure");
+        assert_eq!(fixture.provider.part_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.provider.abort_calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

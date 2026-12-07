@@ -12,6 +12,7 @@ use crate::Result;
 
 /// Data-driven artifacts meaning a recording is still being written or converted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     #[serde(default = "default_roots")]
     pub roots: Vec<PathBuf>,

@@ -143,7 +143,9 @@ The request shape is:
 `kind` is one of `local`, `s3`, `azure_blob`, `google_drive`, `onedrive`, `ftp`, `ftps`, or
 `sftp`; the `config` object for each kind is described below. Omitted fields use safe
 defaults: `discovery` scans the platform default Zoom folder, `concurrency` is 2, and every
-`limits` field falls back to its default. `selected` is a list of exact asset paths; when omitted,
+`limits` field falls back to its default. Unknown keys at the top level, in `discovery`, and
+in `limits` are rejected with an error that names the key, so a typo never silently falls
+back to a default. `chunk_bytes` must be between 1 and 268435456 (256 MiB). `selected` is a list of exact asset paths; when omitted,
 every ready asset is eligible. `ZOOM_UPLOADER_LEDGER` can supply the ledger path instead of
 `ledger_path`; on Unix the ledger directory and file are created readable by the current
 user only. Ctrl-C (SIGINT) or SIGTERM stops the run gracefully: transfers are paused, their
