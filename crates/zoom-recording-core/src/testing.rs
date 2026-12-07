@@ -247,6 +247,86 @@ impl DestinationProvider for MemoryProvider {
     }
 }
 
+/// Meeting folders on disk plus a ledger, for driving the real queue against a provider.
+pub struct Harness {
+    pub dir: tempfile::TempDir,
+    pub ledger: std::sync::Arc<crate::ledger::Ledger>,
+}
+
+impl Harness {
+    pub fn new() -> Self {
+        let ledger = std::sync::Arc::new(crate::ledger::Ledger::in_memory().unwrap());
+        ledger
+            .upsert_destination(&crate::ledger::DestinationConfig {
+                id: "dest".into(),
+                name: "Test".into(),
+                kind: "test".into(),
+                concurrency: 4,
+                config: serde_json::json!({}),
+            })
+            .unwrap();
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            ledger,
+        }
+    }
+
+    /// Create a meeting folder with the given files and queue them for upload.
+    pub fn add_meeting(
+        &self,
+        folder: &str,
+        zoom_id: Option<&str>,
+        topic: &str,
+        files: &[(&str, &[u8])],
+    ) -> Vec<crate::model::RecordingAsset> {
+        use chrono::TimeZone;
+        let path = self.dir.path().join(folder);
+        std::fs::create_dir_all(&path).unwrap();
+        let meeting_id = uuid::Uuid::new_v4().to_string();
+        let assets: Vec<crate::model::RecordingAsset> = files
+            .iter()
+            .map(|(name, bytes)| {
+                std::fs::write(path.join(name), bytes).unwrap();
+                crate::model::RecordingAsset {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    meeting_id: meeting_id.clone(),
+                    path: path.join(name),
+                    file_name: (*name).into(),
+                    kind: crate::model::AssetKind::Video,
+                    size: bytes.len() as u64,
+                    modified_at: None,
+                    fingerprint: format!("{folder}/{name}/{}", bytes.len()),
+                    ready: true,
+                }
+            })
+            .collect();
+        self.ledger
+            .record_discovery(&[crate::model::MeetingRecord {
+                id: meeting_id,
+                meeting_id: zoom_id.map(str::to_owned),
+                topic: topic.into(),
+                started_at: Some(chrono::Utc.with_ymd_and_hms(2026, 12, 5, 10, 0, 0).unwrap()),
+                folder: path,
+                assets: assets.clone(),
+            }])
+            .unwrap();
+        self.ledger.enqueue_assets("dest", &assets).unwrap();
+        assets
+    }
+
+    pub fn queue(
+        &self,
+        provider: std::sync::Arc<dyn DestinationProvider>,
+        limits: crate::queue::QueueLimits,
+    ) -> crate::queue::UploadQueue {
+        crate::queue::UploadQueue::new(self.ledger.clone(), provider, "dest", limits, 4)
+    }
+
+    pub fn jobs(&self) -> Vec<crate::model::UploadJob> {
+        self.ledger.jobs("dest").unwrap()
+    }
+}
+
 /// Minimal in-process HTTP/1.1 server for provider tests. Each connection serves one
 /// request; every request is recorded so tests can assert on headers and call counts.
 pub mod http {

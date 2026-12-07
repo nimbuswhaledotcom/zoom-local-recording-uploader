@@ -866,36 +866,25 @@ fn clean(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::manifest::MonthlyIndex;
-    use crate::model::{AssetKind, MeetingRecord, RecordingAsset};
+    use crate::model::RecordingAsset;
     use crate::testing::MemoryProvider;
-    use chrono::TimeZone;
 
     struct Fixture {
-        dir: tempfile::TempDir,
+        harness: crate::testing::Harness,
         ledger: Arc<Ledger>,
         provider: Arc<MemoryProvider>,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let ledger = Arc::new(Ledger::in_memory().unwrap());
-            ledger
-                .upsert_destination(&crate::ledger::DestinationConfig {
-                    id: "dest".into(),
-                    name: "Test".into(),
-                    kind: "memory".into(),
-                    concurrency: 4,
-                    config: serde_json::json!({}),
-                })
-                .unwrap();
+            let harness = crate::testing::Harness::new();
             Self {
-                dir: tempfile::tempdir().unwrap(),
-                ledger,
+                ledger: harness.ledger.clone(),
+                harness,
                 provider: Arc::new(MemoryProvider::new()),
             }
         }
 
-        /// Create a meeting folder with the given files and queue them for upload.
         fn add_meeting(
             &self,
             folder: &str,
@@ -903,52 +892,15 @@ mod tests {
             topic: &str,
             files: &[(&str, &[u8])],
         ) -> Vec<RecordingAsset> {
-            let path = self.dir.path().join(folder);
-            std::fs::create_dir_all(&path).unwrap();
-            let meeting_id = uuid::Uuid::new_v4().to_string();
-            let assets: Vec<RecordingAsset> = files
-                .iter()
-                .map(|(name, bytes)| {
-                    std::fs::write(path.join(name), bytes).unwrap();
-                    RecordingAsset {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        meeting_id: meeting_id.clone(),
-                        path: path.join(name),
-                        file_name: (*name).into(),
-                        kind: AssetKind::Video,
-                        size: bytes.len() as u64,
-                        modified_at: None,
-                        fingerprint: format!("{folder}/{name}/{}", bytes.len()),
-                        ready: true,
-                    }
-                })
-                .collect();
-            self.ledger
-                .record_discovery(&[MeetingRecord {
-                    id: meeting_id,
-                    meeting_id: zoom_id.map(str::to_owned),
-                    topic: topic.into(),
-                    started_at: Some(chrono::Utc.with_ymd_and_hms(2026, 12, 5, 10, 0, 0).unwrap()),
-                    folder: path,
-                    assets: assets.clone(),
-                }])
-                .unwrap();
-            self.ledger.enqueue_assets("dest", &assets).unwrap();
-            assets
+            self.harness.add_meeting(folder, zoom_id, topic, files)
         }
 
         fn queue(&self, limits: QueueLimits) -> UploadQueue {
-            UploadQueue::new(
-                self.ledger.clone(),
-                self.provider.clone(),
-                "dest",
-                limits,
-                4,
-            )
+            self.harness.queue(self.provider.clone(), limits)
         }
 
         fn jobs(&self) -> Vec<crate::model::UploadJob> {
-            self.ledger.jobs("dest").unwrap()
+            self.harness.jobs()
         }
     }
 
