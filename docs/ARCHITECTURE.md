@@ -1,8 +1,7 @@
 # Zoom Local Recording Uploader — Architecture and MVP Plan
 
-Status: **PM-approved scope; implementation complete pending acceptance.** The boundaries
-below keep destination providers, metadata, queueing, and the ledger reusable by the later
-Zoom Cloud Recording Exporter.
+The boundaries below keep destination providers, metadata, queueing, and the ledger in a
+reusable, UI-independent core crate.
 
 ## Product shape
 
@@ -13,14 +12,14 @@ desktop shell:
 ```text
 crates/zoom-recording-core/   Reusable discovery, queue, ledger, manifest, destinations
 crates/zoom-uploader-agent/   Headless request model, provider factory, CLI
-crates/zoom-local-uploader/   Tauri app, tray, commands, settings UI, agent binary
-src/                          Web UI
+crates/zoom-local-uploader/   Tauri app, commands, window configuration
+ui/                           Static web UI served by the Tauri shell
 ```
 
 The headless agent and desktop app both start the same engine API. No provider, SQLite,
 hashing, or discovery logic belongs in the Tauri layer. The desktop shell is excluded from
-workspace `default-members` so low-memory development can verify headless crates without
-pulling GTK/WebKit.
+workspace `default-members`, so a plain `cargo test` verifies the headless crates without
+pulling in GTK/WebKit.
 
 ## Reusable core
 
@@ -171,28 +170,24 @@ Tests are deterministic and do not touch real recordings or external accounts:
 3. Local filesystem integration tests for the complete discover → enqueue → upload →
    verify → manifest cycle.
 4. HTTP mocks for provider request shapes and OAuth token refresh. Container-based S3 and
-   SFTP tests run where CI supports them and are otherwise mocked.
+   SFTP tests run where a container runtime is available and are otherwise mocked.
 5. A headless smoke run using generated fixture recordings only.
 
 All fixtures are created under the repository or system temporary directory. The product
 must not move, rename, or delete real Zoom recordings.
 
-## CI and packaging
+## Packaging
 
-GitHub Actions runs on `ubuntu-22.04`, `macos-latest`, and `windows-latest`: formatting,
-Clippy with warnings denied, headless tests, the static UI copy, and a non-publishing
-debug Tauri build. Linux jobs install the required WebKit/GTK packages. macOS and Windows jobs
-exercise unsigned developer builds initially.
+The desktop shell is built with the Tauri CLI (`cargo tauri build`) from
+`crates/zoom-local-uploader`; the static UI in `ui/` is bundled as-is. Icons for Windows
+(`.ico`), macOS (`.icns`), and Linux (PNG) live next to the Tauri configuration.
 
 Release signing is documented but not invented: macOS requires Developer ID
 Application/Installer identities plus notarization credentials; Windows requires an EV or
 OV code-signing certificate and configurable signing step; Linux artifacts can be AppImage
 and platform packages, with signing added when keys are supplied.
 
-## MVP acceptance
+## Roadmap
 
-The PM acceptance gate is the headless test suite, local end-to-end fixture, six destination
-families, README coverage, and a three-OS CI workflow. The first real Actions run closes
-desktop-shell verification; release signing is documented separately. Later increments can
-add Entra ID OAuth, extra providers, advanced schedules, richer settings UI, and platform
-signing.
+Later increments can add Entra ID OAuth, extra providers, advanced schedules, a richer
+settings UI, and platform signing.

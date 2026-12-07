@@ -3,8 +3,8 @@
 Cross-platform desktop uploader for Zoom **local** recordings. It discovers completed
 recordings already on the computer, lets the user choose what may leave the machine, and
 uploads it to storage the user controls. The reusable engine is separated from the Tauri UI
-so the later Zoom Cloud Recording Exporter can share discovery, queueing, ledger, manifest,
-and destination-provider logic.
+so discovery, queueing, the ledger, manifest writing, and destination providers can be
+reused by other tools.
 
 ## Current capabilities
 
@@ -31,10 +31,14 @@ and destination-provider logic.
 crates/zoom-recording-core    Reusable, UI-independent engine
 crates/zoom-uploader-agent    Headless agent, provider factory, request model
 crates/zoom-local-uploader    Tauri desktop shell and commands
-src/                          Minimal static review UI
+ui/                           Minimal static review UI served by the desktop shell
 docs/ARCHITECTURE.md          Boundaries, data model, and threat/trust notes
-.github/workflows/ci.yml      Linux, macOS, and Windows verification
+LICENSE                       MIT
 ```
+
+A plain `cargo build`, `cargo test`, or `cargo clippy` at the repository root covers only
+the two headless crates (`default-members`). The desktop shell is built explicitly, see
+below.
 
 ## Install build prerequisites
 
@@ -63,29 +67,30 @@ sudo apt install -y build-essential curl wget file pkg-config \
 ```
 
 Other distributions need the equivalents of GTK 3, WebKitGTK 4.1, and appindicator
-development packages. The CI file is the executable dependency list.
+development packages. The headless crates (core and agent) need only a C toolchain,
+`pkg-config`, and OpenSSL development headers on Linux.
 
 ## Run the desktop app
 
-From the repository root:
+Install the Tauri CLI once, then run it from the desktop crate. The static UI in `ui/` is
+served directly; there is no frontend build or copy step.
 
 ```sh
-mkdir -p dist
-cp index.html dist/index.html
-cp -R src dist/src
+cargo install tauri-cli --version "^2" --locked
+cd crates/zoom-local-uploader
 cargo tauri dev
 ```
 
-For a local non-bundled executable:
+For a local non-bundled executable (still from `crates/zoom-local-uploader`):
 
 ```sh
 cargo tauri build --debug --no-bundle
 ```
 
 The current UI can scan, select assets, and upload to one destination pasted as JSON. The
-keychain commands are exposed to the UI; richer settings and credential capture continue in
-the next UI increment. Agent configuration is the supported path for scripted or scheduled
-uploads.
+UI can store, check, and delete keychain secrets; it can never read one back, because
+secrets are resolved only inside the Rust process. Agent configuration is the supported
+path for scripted or scheduled uploads.
 
 ## Run the headless agent
 
@@ -113,9 +118,9 @@ The request shape is:
   "destination": {
     "id": "primary",
     "name": "Primary archive",
-    "kind": local | s3 | azure_blob | google_drive | onedrive | ftp | ftps | sftp,
+    "kind": "local",
     "concurrency": 2,
-    "config": {}
+    "config": { "root": "/mnt/archive/zoom" }
   },
   "selected": ["/absolute/path/zoom_recording.mp4"],
   "limits": {
@@ -128,7 +133,10 @@ The request shape is:
 }
 ```
 
-Omitted fields use safe defaults. `selected` is a list of exact asset paths; when omitted,
+`kind` is one of `local`, `s3`, `azure_blob`, `google_drive`, `onedrive`, `ftp`, `ftps`, or
+`sftp`; the `config` object for each kind is described below. Omitted fields use safe
+defaults: `discovery` scans the platform default Zoom folder, `concurrency` is 2, and every
+`limits` field falls back to its default. `selected` is a list of exact asset paths; when omitted,
 every ready asset is eligible. `ZOOM_UPLOADER_LEDGER` can supply the ledger path instead of
 `ledger_path`. The per-destination concurrency is independent of `global_concurrency`; the
 effective worker count is the lower of the two.
@@ -146,9 +154,10 @@ In an agent config, replace any secret value shown below with a reference:
 {"$secret": "ZoomLocalUploader/primary/s3/secret_access_key"}
 ```
 
-The desktop commands `store_credential` and `load_credential` use that `service/account`
-keychain entry. Direct values are supported for ephemeral local testing; production
-configurations should use references so the durable file contains no secret.
+The desktop commands `store_credential`, `credential_exists`, and `delete_credential`
+manage that `service/account` keychain entry; there is deliberately no command that returns
+a stored secret to the UI. Direct values are supported for ephemeral local testing;
+production configurations should use references so the durable file contains no secret.
 
 ### Local or network folder
 
@@ -203,9 +212,11 @@ store the refresh token in the keychain.
 
 ### OneDrive
 
-Register a Microsoft public/confidential client, request `Files.ReadWrite` or the narrower
-`Files.ReadWrite.All` scope appropriate to your tenant, complete consent offline, and store
-the refresh token in the keychain.
+Register a Microsoft public/confidential client, request the `Files.ReadWrite` and
+`offline_access` scopes, complete consent offline, and store the refresh token in the
+keychain. `Files.ReadWrite` covers the signed-in user's own OneDrive; the broader
+`Files.ReadWrite.All` is needed only to write to a drive owned by someone else, so avoid it
+unless you must.
 
 ```json
 {
@@ -251,24 +262,20 @@ known-clean state. Attempts are capped by `max_attempts` and retained history is
 The manifest contains source identity, remote path, size, SHA-256, timestamps, and final
 status. It is merged idempotently and never overwrites a good record with a partial one.
 
-## Local development on low-memory hosts
+## Development
 
-The shared build host used for this project has limited RAM. Use:
+From the repository root, these cover the headless crates:
 
 ```sh
-/home/dreamtcs/happy/Bots/chief_of_staff/bin/lowram-build.sh \
-  cargo test -p zoom-recording-core -- --test-threads=1
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
-The workspace sets no debuginfo, one codegen unit, and one job by default. Do not run
-Tauri/GTK/WebKit compilation locally on that host; GitHub Actions is the desktop-shell
-check.
+The desktop crate pulls in GTK/WebKit on Linux, so it is excluded from the default
+members; build it explicitly with the Tauri CLI as described above.
 
-## CI and signing
-
-`.github/workflows/ci.yml` runs formatting, Clippy with warnings denied, headless tests, and
-a non-publishing debug Tauri build on `ubuntu-22.04`, `macos-latest`, and
-`windows-latest`. It creates no release and signs nothing.
+## Release signing
 
 Release signing is configuration, not included secret material:
 

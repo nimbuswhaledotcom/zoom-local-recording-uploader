@@ -51,7 +51,7 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn production_timeouts_match_exporter_policy() {
+    fn production_timeouts_are_bounded() {
         assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(15));
         assert_eq!(IDLE_READ_TIMEOUT, Duration::from_secs(60));
         build_http_client().expect("production HTTP client should build");
