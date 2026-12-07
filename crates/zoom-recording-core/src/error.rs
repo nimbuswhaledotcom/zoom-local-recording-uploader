@@ -18,6 +18,8 @@ pub enum CoreError {
     Database(#[from] rusqlite::Error),
     #[error("destination error: {0}")]
     Destination(String),
+    #[error("{0}")]
+    Busy(String),
     #[error("queue is closed")]
     QueueClosed,
     #[error("integrity check failed for {path}: expected {expected}, actual {actual}")]

@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod error;
 pub mod integrity;
 pub mod ledger;
+pub mod lock;
 pub mod manifest;
 pub mod model;
 pub mod queue;

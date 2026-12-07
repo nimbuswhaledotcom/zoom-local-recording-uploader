@@ -215,6 +215,9 @@ impl UploadQueue {
     /// A ledger is assumed to be driven by one queue per destination at a time.
     pub async fn run_until_idle(&self) -> crate::Result<RunReport> {
         self.limits.validate()?;
+        // Only one run per destination may touch the jobs: recovering interrupted work below
+        // would otherwise steal the uploads of a run that is still going. Held until return.
+        let _run_lock = self.ledger.acquire_run_lock(&self.destination_id)?;
         let mut report = RunReport::default();
         self.ledger
             .recover_interrupted(&self.destination_id, chrono::Duration::zero())?;
@@ -889,6 +892,15 @@ mod tests {
             }
         }
 
+        fn on_disk() -> Self {
+            let harness = crate::testing::Harness::on_disk();
+            Self {
+                ledger: harness.ledger.clone(),
+                harness,
+                provider: Arc::new(MemoryProvider::new()),
+            }
+        }
+
         fn add_meeting(
             &self,
             folder: &str,
@@ -905,6 +917,10 @@ mod tests {
 
         fn jobs(&self) -> Vec<crate::model::UploadJob> {
             self.harness.jobs()
+        }
+
+        fn ledger_path(&self) -> std::path::PathBuf {
+            self.harness.dir.path().join("state").join("ledger.sqlite3")
         }
     }
 
@@ -1375,6 +1391,70 @@ mod tests {
         let job = fixture.jobs().remove(0);
         assert_eq!(job.attempts, 1);
         assert!(job.next_attempt_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_run_is_refused_while_the_first_holds_the_lock() {
+        let fixture = Fixture::on_disk();
+        fixture.add_meeting("m", Some("1"), "T", &[("a.mp4", b"0123456789")]);
+        // A first run is mid-transfer: its job is `uploading` and it holds the lock.
+        let live = fixture.ledger.claim_due_jobs("dest", 1, 5).unwrap();
+        assert_eq!(live.len(), 1);
+        let lock = fixture.ledger.acquire_run_lock("dest").unwrap();
+        assert!(lock.path().is_some());
+
+        // Even through a second ledger handle (as another process would have), a new run
+        // must refuse to start and must leave the live job alone.
+        let other = Arc::new(Ledger::open(fixture.ledger_path()).unwrap());
+        let queue = UploadQueue::new(other, fixture.provider.clone(), "dest", fast(), 4);
+        let error = queue.run_until_idle().await.unwrap_err();
+        assert!(matches!(error, CoreError::Busy(_)), "{error}");
+        assert!(error.to_string().contains("another upload run is active"));
+        assert_eq!(
+            fixture.jobs()[0].status,
+            crate::model::UploadJobStatus::Uploading,
+            "a refused run must not re-queue the live job"
+        );
+        assert_eq!(fixture.provider.begin_calls.load(Ordering::Relaxed), 0);
+        drop(lock);
+    }
+
+    #[tokio::test]
+    async fn the_run_lock_is_released_after_a_normal_end_and_after_a_stop() {
+        let fixture = Fixture::on_disk();
+        fixture.add_meeting("m", Some("1"), "T", &[("a.mp4", b"0123456789")]);
+        // After a stop (graceful shutdown) ...
+        let queue = fixture.queue(fast());
+        let stopped = queue.stopped.clone();
+        *fixture.provider.on_begin.lock().unwrap() = Some(Box::new(move |_| {
+            stopped.store(true, Ordering::Relaxed);
+        }));
+        let report = queue.run_until_idle().await.unwrap();
+        assert_eq!(report.stopped, 1);
+        drop(
+            fixture
+                .ledger
+                .acquire_run_lock("dest")
+                .expect("free after a stop"),
+        );
+        // ... and after a normal end.
+        *fixture.provider.on_begin.lock().unwrap() = None;
+        let report = fixture.queue(fast()).run_until_idle().await.unwrap();
+        assert_eq!(report.manifested, 1);
+        drop(
+            fixture
+                .ledger
+                .acquire_run_lock("dest")
+                .expect("free after a run"),
+        );
+    }
+
+    #[tokio::test]
+    async fn locks_are_per_destination() {
+        let fixture = Fixture::on_disk();
+        let _a = fixture.ledger.acquire_run_lock("a").unwrap();
+        let _b = fixture.ledger.acquire_run_lock("b").unwrap();
+        assert!(fixture.ledger.acquire_run_lock("a").is_err());
     }
 
     #[tokio::test]

@@ -237,6 +237,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_overlapping_run_on_the_same_ledger_is_refused_without_touching_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let zoom = temp.path().join("zoom");
+        let folder = zoom.join("2026-12-05 09.30.00 Busy 111111111");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("busy.mp4"), b"recording").unwrap();
+        let ledger = temp.path().join("ledger.sqlite3");
+        let root = temp.path().join("dest");
+
+        // Another process (or an earlier, still running upload) holds the destination.
+        let other = Ledger::open(&ledger).unwrap();
+        let lock = other.acquire_run_lock("d").unwrap();
+        let error = run_agent_once(request(&zoom, &ledger, "d", &root, None))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("another upload run is active"),
+            "{error}"
+        );
+        assert!(media_files(&root).is_empty());
+
+        // Once it is done the next run proceeds normally.
+        drop(lock);
+        let report = run_agent_once(request(&zoom, &ledger, "d", &root, None))
+            .await
+            .unwrap();
+        assert_eq!((report.verified, report.manifested), (1, 1));
+    }
+
+    #[tokio::test]
     async fn shutdown_pauses_the_upload_and_the_next_run_resumes_it() {
         let temp = tempfile::tempdir().unwrap();
         let zoom = temp.path().join("zoom");

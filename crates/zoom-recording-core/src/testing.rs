@@ -271,6 +271,24 @@ impl Harness {
         }
     }
 
+    /// Like [`Harness::new`], with the ledger stored in a file (so run locks work).
+    pub fn on_disk() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = std::sync::Arc::new(
+            crate::ledger::Ledger::open(dir.path().join("state").join("ledger.sqlite3")).unwrap(),
+        );
+        ledger
+            .upsert_destination(&crate::ledger::DestinationConfig {
+                id: "dest".into(),
+                name: "Test".into(),
+                kind: "test".into(),
+                concurrency: 4,
+                config: serde_json::json!({}),
+            })
+            .unwrap();
+        Self { dir, ledger }
+    }
+
     /// Create a meeting folder with the given files and queue them for upload.
     pub fn add_meeting(
         &self,

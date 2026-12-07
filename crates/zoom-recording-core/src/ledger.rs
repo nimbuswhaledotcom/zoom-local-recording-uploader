@@ -76,6 +76,8 @@ pub struct AttemptRecord {
 /// SQLite ledger. All public methods serialize database access; long uploads happen outside.
 pub struct Ledger {
     connection: Mutex<Connection>,
+    /// Database file, used to place the run lock next to it. `None` for in-memory ledgers.
+    path: Option<PathBuf>,
 }
 
 fn connection_error(error: rusqlite::Error) -> CoreError {
@@ -108,6 +110,7 @@ impl Ledger {
             .map_err(connection_error)?;
         let ledger = Self {
             connection: Mutex::new(connection),
+            path: Some(path.to_path_buf()),
         };
         ledger.migrate()?;
         restrict_file(path)?;
@@ -121,9 +124,34 @@ impl Ledger {
             .map_err(connection_error)?;
         let ledger = Self {
             connection: Mutex::new(connection),
+            path: None,
         };
         ledger.migrate()?;
         Ok(ledger)
+    }
+
+    /// Path of the advisory lock file that guards runs of `destination_id`, next to the
+    /// database. `None` for in-memory ledgers.
+    pub fn run_lock_path(&self, destination_id: &str) -> Option<PathBuf> {
+        use sha2::Digest;
+        let path = self.path.as_ref()?;
+        let tag = hex::encode(sha2::Sha256::digest(destination_id.as_bytes()));
+        let mut name = path.file_name()?.to_os_string();
+        name.push(format!(".{}.lock", &tag[..16]));
+        Some(path.with_file_name(name))
+    }
+
+    /// Take the exclusive run lock for `destination_id`, or fail with [`CoreError::Busy`] if
+    /// another run (in this or any other process using the same ledger) holds it.
+    ///
+    /// The queue takes this itself for the whole of `run_until_idle`; it is public so that
+    /// other programs sharing the ledger can serialize their own maintenance work with runs.
+    /// The OS releases the lock if the holder crashes.
+    pub fn acquire_run_lock(&self, destination_id: &str) -> Result<crate::lock::RunLock> {
+        match self.run_lock_path(destination_id) {
+            Some(path) => crate::lock::RunLock::acquire(path),
+            None => Ok(crate::lock::RunLock::unshared()),
+        }
     }
 
     fn migrate(&self) -> Result<()> {
