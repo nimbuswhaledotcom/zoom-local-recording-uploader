@@ -404,6 +404,36 @@ impl Ledger {
             .map_err(connection_error)
     }
 
+    /// Give every failed job of a destination a fresh attempt budget for a new run.
+    ///
+    /// A job that exhausted its retries (or failed permanently) in an earlier run is not
+    /// abandoned: the cause may be gone by now (network back, credentials fixed). `attempts`
+    /// therefore counts the attempts made in the current run; the `attempts` table keeps the
+    /// full history. Within a run the queue still never retries a permanent failure.
+    pub fn requeue_failed(&self, destination_id: &str) -> Result<usize> {
+        let connection = self.connection.lock().map_err(|_| poisoned())?;
+        connection
+            .execute(
+                "UPDATE upload_jobs SET status='queued',attempts=0,next_attempt_at=NULL,updated_at=?1
+                 WHERE destination_id=?2 AND status='failed'",
+                params![Utc::now().to_rfc3339(), destination_id],
+            )
+            .map_err(connection_error)
+    }
+
+    /// Number of jobs for a destination currently in `status`.
+    pub fn count_jobs(&self, destination_id: &str, status: UploadJobStatus) -> Result<usize> {
+        let connection = self.connection.lock().map_err(|_| poisoned())?;
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM upload_jobs WHERE destination_id=?1 AND status=?2",
+                params![destination_id, status.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(connection_error)?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Earliest time a failed job becomes eligible for another attempt, if any.
     pub fn next_retry_at(
         &self,

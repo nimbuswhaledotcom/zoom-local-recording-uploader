@@ -211,12 +211,16 @@ impl UploadQueue {
     /// backoff elapses, then publish metadata for verified jobs.
     ///
     /// Jobs left `uploading` or `paused` by an interrupted earlier run are recovered once
-    /// at the start. A ledger is assumed to be driven by one queue per destination at a time.
+    /// at the start, and jobs that failed in an earlier run get a fresh attempt budget.
+    /// A ledger is assumed to be driven by one queue per destination at a time.
     pub async fn run_until_idle(&self) -> crate::Result<RunReport> {
         self.limits.validate()?;
         let mut report = RunReport::default();
         self.ledger
             .recover_interrupted(&self.destination_id, chrono::Duration::zero())?;
+        // Jobs that failed for good in an earlier run get a fresh budget now, so a network
+        // outage or an expired token does not leave them failed forever.
+        self.ledger.requeue_failed(&self.destination_id)?;
         loop {
             while self.paused.load(Ordering::Relaxed) && !self.is_stopped() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1309,6 +1313,68 @@ mod tests {
         .unwrap();
         assert_eq!((report.failed, report.verified), (3, 0));
         assert_eq!(fixture.jobs()[0].attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_exhausted_its_retries_succeeds_in_a_later_run_once_the_destination_recovers(
+    ) {
+        let fixture = Fixture::new();
+        fixture.add_meeting("m", Some("1"), "T", &[("a.mp4", b"0123456789")]);
+        fixture
+            .provider
+            .fail_next_parts(usize::MAX, true, "network is down");
+        let limits = QueueLimits {
+            max_attempts: 3,
+            ..fast()
+        };
+        let report = fixture
+            .queue(limits.clone())
+            .run_until_idle()
+            .await
+            .unwrap();
+        assert_eq!((report.failed, report.verified), (3, 0));
+        assert_eq!(
+            fixture.jobs()[0].status,
+            crate::model::UploadJobStatus::Failed
+        );
+        assert!(fixture.jobs()[0].next_attempt_at.is_none());
+
+        // The next scheduled run finds the destination healthy again.
+        fixture
+            .provider
+            .put_part_failures
+            .store(0, Ordering::Relaxed);
+        let report = fixture.queue(limits).run_until_idle().await.unwrap();
+        assert_eq!(
+            (
+                report.processed,
+                report.verified,
+                report.manifested,
+                report.failed
+            ),
+            (1, 1, 1, 0)
+        );
+        let job = fixture.jobs().remove(0);
+        assert_eq!(job.status, crate::model::UploadJobStatus::Manifested);
+        assert_eq!(job.attempts, 0, "attempts count the current run only");
+    }
+
+    #[tokio::test]
+    async fn a_permanent_failure_is_retried_once_per_run_not_in_a_loop() {
+        let fixture = Fixture::new();
+        fixture.add_meeting("m", Some("1"), "T", &[("a.mp4", b"0123456789")]);
+        fixture
+            .provider
+            .fail_next_parts(usize::MAX, false, "forbidden");
+        let parts = || fixture.provider.part_calls.load(Ordering::Relaxed);
+        for run in 1..=3 {
+            let report = fixture.queue(fast()).run_until_idle().await.unwrap();
+            assert_eq!((report.processed, report.failed), (1, 1), "run {run}");
+            assert_eq!(parts(), run, "one attempt per run");
+        }
+        let job = fixture.jobs().remove(0);
+        assert_eq!(job.attempts, 1);
+        assert!(job.next_attempt_at.is_none());
     }
 
     #[tokio::test]
