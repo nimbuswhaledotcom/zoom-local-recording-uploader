@@ -8,9 +8,9 @@ pub mod onedrive;
 pub mod remote;
 
 pub use cloud::{AzureBlobConfig, ObjectStoreProvider, S3Config};
-pub use google_drive::{GoogleDriveConfig, GoogleDriveDestination};
+pub use google_drive::{DriveEndpoints, GoogleDriveConfig, GoogleDriveDestination};
 pub use local::LocalFolderDestination;
-pub use onedrive::{OneDriveConfig, OneDriveDestination};
+pub use onedrive::{OneDriveConfig, OneDriveDestination, OneDriveEndpoints};
 pub use remote::{FileTransferConfig, FileTransferDestination, TransferProtocol};
 
 use async_trait::async_trait;
