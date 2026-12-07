@@ -90,9 +90,12 @@ FTP/TLS and SSH are isolated in the remote provider module.
 
 All direct HTTP destinations share `destinations::http`: rustls, a 15-second connection
 timeout, and a 60-second idle-read timeout. The S3 and Azure builders apply the same
-15-second connection bound through `object_store::ClientOptions`; because that API exposes
-a whole-request timeout rather than a separate idle-read timeout, they use the 60-second
-bound there instead. FTP and SFTP use their own protocols and do not use this client.
+15-second connection bound through `object_store::ClientOptions`. That API only exposes a
+whole-request timeout, so it is sized from the request: 60 seconds plus the time the largest
+body of the request needs at 256 kbit/s (8 MiB parts and reads give about 5 minutes 23
+seconds), capped at two hours. Reads are limited to 8 MiB each and parts of very large files
+get a client sized for their larger parts, so a slow link never hits a timeout shorter than
+the time its part needs. FTP and SFTP use their own protocols and do not use this client.
 
 MVP providers:
 

@@ -17,6 +17,10 @@ use super::{
 /// Smallest part size used for multipart uploads. S3 rejects any non-final part under
 /// 5 MiB (`EntityTooSmall`), so parts are buffered up to this size before being sent.
 const MIN_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Largest range read in one request. The queue may ask for more (its chunk size is
+/// configurable); the reply is shorter and the caller reads on, which keeps every request
+/// within what the client timeout is sized for.
+const MAX_READ_BYTES: usize = MIN_PART_BYTES;
 /// Stay well under S3's 10,000-part limit by growing the part size for very large files.
 const TARGET_MAX_PARTS: u64 = 9_000;
 
@@ -168,52 +172,89 @@ enum Store {
     Azure(Arc<dyn ObjectStore>),
 }
 
+/// Builds a store whose whole-request timeout fits requests of up to the given size.
+type StoreFactory = Arc<dyn Fn(u64) -> DestinationResult<Arc<dyn ObjectStore>> + Send + Sync>;
+
 /// Shared object-store engine for S3-compatible and Azure Blob providers.
 #[derive(Clone)]
 pub struct ObjectStoreProvider {
+    /// Store for requests of up to [`MIN_PART_BYTES`], which is nearly all of them.
     store: Store,
+    /// Makes a store with a longer timeout for the rare larger request (parts of very large
+    /// files, oversized metadata documents).
+    factory: StoreFactory,
     prefix: String,
     uploads: UploadMap,
 }
 
 impl ObjectStoreProvider {
     pub fn s3(config: S3Config) -> DestinationResult<Self> {
-        let mut builder = object_store::aws::AmazonS3Builder::new()
-            .with_bucket_name(config.bucket)
-            .with_region(config.region)
-            .with_access_key_id(config.access_key_id)
-            .with_secret_access_key(config.secret_access_key)
-            .with_virtual_hosted_style_request(!config.path_style)
-            .with_client_options(super::http::object_store_client_options(config.allow_http));
-        if let Some(endpoint) = config.endpoint {
-            builder = builder.with_endpoint(endpoint);
-        }
-        if let Some(token) = config.session_token {
-            builder = builder.with_token(token);
-        }
-        let store: Arc<dyn ObjectStore> = Arc::new(builder.build().map_err(permanent)?);
+        let prefix = config.prefix.clone();
+        let factory: StoreFactory = Arc::new(move |request_bytes| {
+            let config = config.clone();
+            let mut builder = object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name(config.bucket)
+                .with_region(config.region)
+                .with_access_key_id(config.access_key_id)
+                .with_secret_access_key(config.secret_access_key)
+                .with_virtual_hosted_style_request(!config.path_style)
+                .with_client_options(super::http::object_store_client_options(
+                    config.allow_http,
+                    request_bytes,
+                ));
+            if let Some(endpoint) = config.endpoint {
+                builder = builder.with_endpoint(endpoint);
+            }
+            if let Some(token) = config.session_token {
+                builder = builder.with_token(token);
+            }
+            let store: Arc<dyn ObjectStore> = Arc::new(builder.build().map_err(permanent)?);
+            Ok(store)
+        });
+        let store = factory(MIN_PART_BYTES as u64)?;
         Ok(Self {
             store: Store::S3(store),
-            prefix: config.prefix,
+            factory,
+            prefix,
             uploads: Arc::new(AsyncMutex::new(HashMap::new())),
         })
     }
 
     pub fn azure_blob(config: AzureBlobConfig) -> DestinationResult<Self> {
-        let mut builder = object_store::azure::MicrosoftAzureBuilder::new()
-            .with_account(config.account)
-            .with_access_key(config.access_key)
-            .with_container_name(config.container)
-            .with_client_options(super::http::object_store_client_options(config.allow_http));
-        if let Some(endpoint) = config.endpoint {
-            builder = builder.with_endpoint(endpoint);
-        }
-        let store: Arc<dyn ObjectStore> = Arc::new(builder.build().map_err(permanent)?);
+        let prefix = config.prefix.clone();
+        let factory: StoreFactory = Arc::new(move |request_bytes| {
+            let config = config.clone();
+            let mut builder = object_store::azure::MicrosoftAzureBuilder::new()
+                .with_account(config.account)
+                .with_access_key(config.access_key)
+                .with_container_name(config.container)
+                .with_client_options(super::http::object_store_client_options(
+                    config.allow_http,
+                    request_bytes,
+                ));
+            if let Some(endpoint) = config.endpoint {
+                builder = builder.with_endpoint(endpoint);
+            }
+            let store: Arc<dyn ObjectStore> = Arc::new(builder.build().map_err(permanent)?);
+            Ok(store)
+        });
+        let store = factory(MIN_PART_BYTES as u64)?;
         Ok(Self {
             store: Store::Azure(store),
-            prefix: config.prefix,
+            factory,
+            prefix,
             uploads: Arc::new(AsyncMutex::new(HashMap::new())),
         })
+    }
+
+    /// A store whose timeout fits a request moving `request_bytes`. The shared store covers
+    /// everything up to [`MIN_PART_BYTES`].
+    fn store_for(&self, request_bytes: u64) -> DestinationResult<Arc<dyn ObjectStore>> {
+        if request_bytes <= MIN_PART_BYTES as u64 {
+            Ok(self.object_store())
+        } else {
+            (self.factory)(request_bytes)
+        }
     }
 
     fn upload_id(session: &UploadSession) -> DestinationResult<String> {
@@ -314,6 +355,7 @@ impl DestinationProvider for ObjectStoreProvider {
             return Ok(Vec::new());
         }
         let path = key(relative, &self.prefix);
+        let length = length.min(MAX_READ_BYTES);
         let options = GetOptions {
             range: Some(GetRange::Bounded(offset..offset + length as u64)),
             ..Default::default()
@@ -342,7 +384,7 @@ impl DestinationProvider for ObjectStoreProvider {
     ) -> DestinationResult<PutResult> {
         let path = key(relative, &self.prefix);
         let result = self
-            .object_store()
+            .store_for(bytes.len() as u64)?
             .put(&path, bytes.into())
             .await
             .map_err(classify)?;
@@ -359,12 +401,13 @@ impl DestinationProvider for ObjectStoreProvider {
         _resume_from: Option<u64>,
     ) -> DestinationResult<UploadSession> {
         let path = key(relative, &self.prefix);
+        let part_bytes = MIN_PART_BYTES.max(size.div_ceil(TARGET_MAX_PARTS) as usize);
+        // The client's whole-request timeout must allow one part at a slow link's speed.
         let upload = self
-            .object_store()
+            .store_for(part_bytes as u64)?
             .put_multipart(&path)
             .await
             .map_err(classify)?;
-        let part_bytes = MIN_PART_BYTES.max(size.div_ceil(TARGET_MAX_PARTS) as usize);
         let id = uuid::Uuid::new_v4().to_string();
         self.uploads.lock().await.insert(
             id.clone(),
@@ -714,6 +757,42 @@ mod tests {
             provider.read_range("absent", 0, 4).await,
             Err(DestinationFailure::Permanent(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_single_read_never_asks_for_more_than_the_timeout_is_sized_for() {
+        let state = Arc::new(Mutex::new(S3State::default()));
+        let server = MockServer::start(s3_server(state)).await;
+        let provider = provider(&server, "").await;
+        let data = payload(10 * MIB);
+        provider
+            .write_small_unchecked("big.bin", data.clone())
+            .await
+            .unwrap();
+        // The queue may ask for a chunk larger than the cap (its size is configurable);
+        // the reply is capped and the caller reads on from where it ended.
+        let first = provider.read_range("big.bin", 0, 64 * MIB).await.unwrap();
+        assert_eq!(first.len(), MAX_READ_BYTES);
+        assert_eq!(first, data[..MAX_READ_BYTES]);
+        let rest = provider
+            .read_range("big.bin", first.len() as u64, 64 * MIB)
+            .await
+            .unwrap();
+        assert_eq!(rest, data[MAX_READ_BYTES..]);
+    }
+
+    #[tokio::test]
+    async fn very_large_files_still_start_with_a_client_sized_for_their_bigger_parts() {
+        let state = Arc::new(Mutex::new(S3State::default()));
+        let server = MockServer::start(s3_server(state.clone())).await;
+        let provider = provider(&server, "").await;
+        // 200 GiB / 9000 parts is ~23 MiB per part, above the shared client's 8 MiB sizing.
+        let session = provider
+            .begin_upload("huge.bin", 200 * 1024 * 1024 * 1024, None)
+            .await
+            .unwrap();
+        provider.abort_upload(session).await.unwrap();
+        assert_eq!(state.lock().unwrap().aborted.len(), 1);
     }
 
     #[test]
