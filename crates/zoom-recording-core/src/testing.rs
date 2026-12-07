@@ -36,6 +36,8 @@ pub struct MemoryProvider {
     pub part_sizes: Mutex<Vec<usize>>,
     /// The next `put_part` stores only this many bytes of its chunk (a partial commit).
     pub keep_once: Mutex<Option<usize>>,
+    /// While set, `put_part` acknowledges chunks but stores none of them.
+    pub forget_parts: AtomicBool,
     /// Largest number of bytes one `read_range` returns (0 = unlimited).
     pub max_read: AtomicUsize,
     /// Whether `remote_size` reports the stored size.
@@ -207,6 +209,7 @@ impl DestinationProvider for MemoryProvider {
         }
         self.part_sizes.lock().unwrap().push(chunk.len());
         let kept = match self.keep_once.lock().unwrap().take() {
+            _ if self.forget_parts.load(Ordering::Relaxed) => 0,
             Some(keep) => keep.min(chunk.len()),
             None => chunk.len(),
         };

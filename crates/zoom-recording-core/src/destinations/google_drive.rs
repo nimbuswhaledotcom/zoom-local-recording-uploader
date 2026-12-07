@@ -729,6 +729,10 @@ mod tests {
         sessions: BTreeMap<String, Session>,
         /// The next chunk is only partially committed (this many bytes).
         commit_limit_once: Option<usize>,
+        /// Every chunk is acknowledged with `308` and no `Range`: nothing is ever stored.
+        forget_chunks: bool,
+        /// Chunk `PUT`s received.
+        chunk_puts: usize,
         fail_list_with: Option<u16>,
         list_queries: Vec<String>,
         folder_creates: usize,
@@ -865,7 +869,13 @@ mod tests {
                 ("PUT", _) if path.starts_with("/session/") => {
                     let id = path.trim_start_matches("/session/").to_owned();
                     let range = request.header("content-range").unwrap().to_owned();
-                    let limit = drive.commit_limit_once.take();
+                    let mut limit = drive.commit_limit_once.take();
+                    if !range.starts_with("bytes */") {
+                        drive.chunk_puts += 1;
+                        if drive.forget_chunks {
+                            limit = Some(0);
+                        }
+                    }
                     let session = drive.sessions.get_mut(&id).unwrap();
                     if range.starts_with("bytes */") {
                         // Status query: report what is stored.
@@ -1052,6 +1062,31 @@ mod tests {
                 .content,
             data
         );
+    }
+
+    #[tokio::test]
+    async fn a_destination_that_never_advances_fails_the_attempt_instead_of_spinning_forever() {
+        let (state, _server, destination) = start().await;
+        let data = payload(1_000_000);
+        let harness = Harness::new();
+        harness.add_meeting("m", Some("777"), "T", &[("a.mp4", &data)]);
+        // `308` without a `Range` header: the server claims to have stored nothing.
+        state.lock().unwrap().forget_chunks = true;
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            harness
+                .queue(Arc::new(destination), limits(ALIGN))
+                .run_until_idle(),
+        )
+        .await
+        .expect("a destination that stores nothing must not keep the queue spinning")
+        .unwrap();
+        assert_eq!((report.verified, report.failed), (0, 3), "3 attempts");
+        let job = harness.jobs().remove(0);
+        assert_eq!(job.status, crate::model::UploadJobStatus::Failed);
+        assert!(job.last_error.unwrap().contains("stored nothing"));
+        let puts = state.lock().unwrap().chunk_puts;
+        assert!(puts <= 3 * 5, "bounded resends, got {puts}");
     }
 
     #[tokio::test]

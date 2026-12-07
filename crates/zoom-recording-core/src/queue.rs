@@ -21,6 +21,11 @@ use crate::CoreError;
 /// Verified jobs are published in batches of this many rows.
 const PUBLISH_BATCH: usize = 500;
 
+/// A destination that keeps reporting an offset at or behind the start of the part just sent
+/// is not storing anything. After this many such parts in a row the attempt fails (and is
+/// retried with backoff) instead of re-sending the same bytes forever.
+const MAX_STALLED_PARTS: u32 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QueueLimits {
@@ -364,6 +369,7 @@ impl UploadQueue {
                 .await;
         }
         let mut buffer = vec![0_u8; part_bytes];
+        let mut stalled_parts = 0_u32;
         while position < size {
             if self.is_stopped() {
                 self.abort(session).await;
@@ -409,6 +415,27 @@ impl UploadQueue {
                 .await
             {
                 Ok(_) => {
+                    if session.next_offset <= position {
+                        stalled_parts += 1;
+                        if stalled_parts >= MAX_STALLED_PARTS {
+                            let stuck_at = session.next_offset;
+                            self.abort(session).await;
+                            return self
+                                .fail(
+                                    job_id,
+                                    &format!(
+                                        "destination stored nothing from {stuck_at} bytes on \
+                                         after {stalled_parts} consecutive parts"
+                                    ),
+                                    true,
+                                    stuck_at,
+                                    started,
+                                )
+                                .await;
+                        }
+                    } else {
+                        stalled_parts = 0;
+                    }
                     let expected = position + filled as u64;
                     if session.next_offset != expected {
                         // The destination reports a different committed offset (for example
@@ -1524,6 +1551,30 @@ mod tests {
             fixture.jobs()[0].status,
             crate::model::UploadJobStatus::Manifested
         );
+    }
+
+    #[tokio::test]
+    async fn a_destination_that_stores_nothing_is_given_up_on_per_attempt() {
+        let fixture = Fixture::new();
+        fixture.add_meeting("m", Some("1"), "T", &[("a.mp4", &[7_u8; 400])]);
+        fixture.provider.forget_parts.store(true, Ordering::Relaxed);
+        let limits = QueueLimits {
+            max_attempts: 2,
+            ..fast()
+        };
+        let report = tokio::time::timeout(
+            Duration::from_secs(10),
+            fixture.queue(limits).run_until_idle(),
+        )
+        .await
+        .expect("the queue must not re-send the same part forever")
+        .unwrap();
+        assert_eq!((report.verified, report.failed), (0, 2));
+        let parts = fixture.provider.part_calls.load(Ordering::Relaxed);
+        assert_eq!(parts, 10, "five stalled parts per attempt, two attempts");
+        assert_eq!(fixture.provider.abort_calls.load(Ordering::Relaxed), 2);
+        let job = fixture.jobs().remove(0);
+        assert!(job.last_error.unwrap().contains("stored nothing"));
     }
 
     #[tokio::test]
