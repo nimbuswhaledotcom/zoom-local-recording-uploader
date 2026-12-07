@@ -27,12 +27,22 @@ button,
   align-items: center;
 }
 
-.destination-label {
+.field-label {
   display: block;
-  margin-top: 1.5rem;
+  margin-top: 1rem;
   font-weight: 600;
 }
 
+section {
+  margin-top: 2rem;
+}
+
+.hint {
+  max-width: 48rem;
+}
+
+input[type='text'],
+input[type='password'],
 textarea {
   width: 100%;
   box-sizing: border-box;
@@ -41,6 +51,9 @@ textarea {
   border-radius: 0.5rem;
   padding: 0.75rem;
   font: 0.875rem ui-monospace, monospace;
+}
+
+textarea {
   resize: vertical;
 }
 

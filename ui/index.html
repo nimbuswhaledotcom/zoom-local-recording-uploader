@@ -12,6 +12,7 @@
         <h1>Zoom Local Recording Uploader</h1>
         <p>Review local recordings, then upload them to storage you control.</p>
       </header>
+
       <section aria-labelledby="scan-heading">
         <h2 id="scan-heading">Recordings</h2>
         <div class="actions">
@@ -19,14 +20,48 @@
           <button id="upload" type="button" disabled>Upload selected</button>
         </div>
         <div id="status" role="status"></div>
-        <label class="destination-label" for="destination">Destination JSON</label>
+        <ul id="recordings"></ul>
+      </section>
+
+      <section aria-labelledby="destination-heading">
+        <h2 id="destination-heading">Destination</h2>
+        <label class="field-label" for="destination">Destination JSON</label>
         <textarea
           id="destination"
           rows="10"
           spellcheck="false"
           placeholder='{"id":"archive","name":"Archive","kind":"local","concurrency":1,"config":{"root":"/path/to/archive"}}'
         ></textarea>
-        <ul id="recordings"></ul>
+        <div class="actions">
+          <button id="test" type="button" disabled>Test connection</button>
+        </div>
+        <div id="test-status" role="status"></div>
+      </section>
+
+      <section aria-labelledby="credentials-heading">
+        <h2 id="credentials-heading">Keychain secrets</h2>
+        <p class="hint">
+          Store a secret in the operating system keychain, then refer to it in the destination
+          JSON as <code>{"$secret": "ZoomLocalUploader/archive/secret_access_key"}</code>.
+          Secrets can be stored, checked, and deleted here but are never shown again.
+        </p>
+        <form id="credential-form" autocomplete="off">
+          <label class="field-label" for="credential-reference">Reference</label>
+          <input
+            id="credential-reference"
+            type="text"
+            spellcheck="false"
+            placeholder="ZoomLocalUploader/archive/secret_access_key"
+          />
+          <label class="field-label" for="credential-secret">Secret</label>
+          <input id="credential-secret" type="password" autocomplete="off" />
+          <div class="actions">
+            <button id="credential-store" type="submit">Store</button>
+            <button id="credential-check" type="button">Check</button>
+            <button id="credential-delete" type="button">Delete</button>
+          </div>
+        </form>
+        <div id="credential-status" role="status"></div>
       </section>
     </main>
     <script type="module" src="src/main.js"></script>

@@ -5,8 +5,8 @@ reusable, UI-independent core crate.
 
 ## Product shape
 
-The product is a Tauri v2 desktop application with a tray presence, a small review UI,
-and a headless agent mode. One Rust workspace contains the reusable engine and the
+The product is a Tauri v2 desktop application with a small review UI, and a headless
+agent for scripted or scheduled use. One Rust workspace contains the reusable engine and the
 desktop shell:
 
 ```text
@@ -147,17 +147,23 @@ provider object identifier, size, SHA-256, source file type, and completed statu
 README explains the layout and duplicate-prevention fields. Existing documents are merged
 rather than replaced.
 
-## User experience and background operation
+## User interface and agent
 
-The tray menu opens Review, Uploads, Settings, Pause All, Resume All, and Quit. Review
-groups meetings and assets with filters for type, date, meeting text, and readiness.
-Uploads shows per-file state, progress, retries, and history. Settings manage folders,
-destinations, concurrency, bandwidth, auto-upload, and credential tests. Auto-watch uses
-the same queue and ledger; it never deletes source recordings.
+The desktop window can scan for recordings, show each meeting's files with their readiness,
+let the user select what to upload, test a destination's connection (a temporary
+write/read/delete), upload to one destination given as JSON, and store, check, or delete
+keychain secrets. It shows a summary when an upload finishes; there is no live progress
+display yet. The shell has no tray icon, folder watching, or auto-upload: those are not
+implemented.
 
-The agent mode can scan on an interval, enqueue selected or eligible assets, and honor
-the same pause and bandwidth settings. It is intended for users who prefer a background
-service; the Tauri app remains the default interactive entry point.
+The agent runs one complete cycle per invocation (discover, queue, upload, verify, publish)
+and exits, which suits a scheduler such as cron, systemd timers, or Task Scheduler. It stops
+gracefully on SIGINT/SIGTERM, pausing transfers so the next run resumes them. Neither entry
+point deletes or renames source recordings.
+
+Both front ends call the same functions: `zoom_uploader_agent::api` holds the operations a
+UI needs (scan, connection test, keychain commands) and runs every blocking call on the
+blocking thread pool.
 
 ## Testing
 

@@ -92,14 +92,16 @@ For a local non-bundled executable (still from `crates/zoom-local-uploader`):
 cargo tauri build --debug --no-bundle
 ```
 
-The current UI can scan, select assets, and upload to one destination pasted as JSON. The
-UI can store, check, and delete keychain secrets; it can never read one back, because
-secrets are resolved only inside the Rust process. Agent configuration is the supported
-path for scripted or scheduled uploads.
+The current UI can scan, select assets, test a destination's connection, and upload to one
+destination pasted as JSON. It can store, check, and delete keychain secrets; it can never
+read one back, because secrets are resolved only inside the Rust process. The desktop app
+has no tray icon, folder watching, or live progress display. Agent configuration is the
+supported path for scripted or scheduled uploads.
 
 ## Run the headless agent
 
-With no arguments, the agent prints discovered recordings and exits:
+`--help` lists the options. With no arguments, the agent prints discovered recordings and
+exits:
 
 ```sh
 cargo run -p zoom-uploader-agent --bin zoom-local-uploader-agent
@@ -143,7 +145,13 @@ The request shape is:
 defaults: `discovery` scans the platform default Zoom folder, `concurrency` is 2, and every
 `limits` field falls back to its default. `selected` is a list of exact asset paths; when omitted,
 every ready asset is eligible. `ZOOM_UPLOADER_LEDGER` can supply the ledger path instead of
-`ledger_path`. The per-destination concurrency is independent of `global_concurrency`; the
+`ledger_path`; on Unix the ledger directory and file are created readable by the current
+user only. Ctrl-C (SIGINT) or SIGTERM stops the run gracefully: transfers are paused, their
+progress is saved, and the next run resumes them (a second signal quits immediately). The
+exit status is 0 on success, 1 on error, 2 for bad usage, and 130/143 when interrupted.
+Secret values in a destination's `config` are replaced with placeholders before the
+configuration is stored in the ledger, and URLs and tokens are removed from stored error
+messages. The per-destination concurrency is independent of `global_concurrency`; the
 effective worker count is the lower of the two.
 
 ## Destination configuration and credentials
@@ -158,6 +166,9 @@ In an agent config, replace any secret value shown below with a reference:
 ```json
 {"$secret": "ZoomLocalUploader/primary/s3/secret_access_key"}
 ```
+
+A reference is always `ZoomLocalUploader/<account>`: the application only reads and writes
+keychain entries under that service name and rejects any other reference.
 
 The desktop commands `store_credential`, `credential_exists`, and `delete_credential`
 manage that `service/account` keychain entry; there is deliberately no command that returns
