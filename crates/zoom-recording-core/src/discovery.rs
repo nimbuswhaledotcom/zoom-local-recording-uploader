@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use walkdir::WalkDir;
 
 use crate::model::{AssetKind, MeetingRecord, RecordingAsset};
@@ -30,7 +31,7 @@ fn default_artifact_patterns() -> Vec<String> {
         r"\.partial$".to_owned(),
         r"\.download$".to_owned(),
         r"\.crdownload$".to_owned(),
-        r"\.zoom".to_owned(),
+        r"\.zoom$".to_owned(),
         r"(?i)lock$".to_owned(),
     ]
 }
@@ -54,12 +55,14 @@ impl Default for DiscoveryConfig {
     }
 }
 
+/// Zoom's default recording folder: `Zoom` inside the user's Documents folder, wherever
+/// the platform keeps it (including a Documents folder redirected to OneDrive).
 pub fn default_roots() -> Vec<PathBuf> {
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(|home| PathBuf::from(home).join("Documents").join("Zoom"))
+    dirs::document_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
+        .map(|documents| documents.join("Zoom"))
         .into_iter()
-        .collect::<Vec<_>>()
+        .collect()
 }
 
 #[derive(Debug)]
@@ -69,12 +72,24 @@ struct ParsedFolder {
     started_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+fn folder_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(
+            r"^(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})[ T](?P<h>\d{1,2})\.(?P<minute>\d{2})(?:\.(?P<second>\d{2}))?\s*(?P<rest>.*)$",
+        )
+        .expect("folder name pattern is valid")
+    })
+}
+
+/// Parse a Zoom meeting folder name. Zoom writes the meeting start in the computer's local
+/// time, so it is converted from the local time zone to UTC.
 fn parse_folder(name: &str) -> Option<ParsedFolder> {
-    let pattern = Regex::new(
-        r"^(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})[ T](?P<h>\d{1,2})\.(?P<minute>\d{2})(?:\.(?P<second>\d{2}))?\s*(?P<rest>.*)$",
-    )
-    .ok()?;
-    let captures = pattern.captures(name)?;
+    parse_folder_in(name, &chrono::Local)
+}
+
+fn parse_folder_in<Tz: TimeZone>(name: &str, zone: &Tz) -> Option<ParsedFolder> {
+    let captures = folder_pattern().captures(name)?;
     let date = NaiveDate::from_ymd_opt(
         captures["y"].parse().ok()?,
         captures["m"].parse().ok()?,
@@ -89,6 +104,13 @@ fn parse_folder(name: &str) -> Option<ParsedFolder> {
             .unwrap_or(0),
     )?;
     let naive = NaiveDateTime::new(date, time);
+    // An ambiguous local time (clocks going back) takes the earlier instant; a time that
+    // never existed (clocks going forward) falls back to reading it as UTC.
+    let started_at = zone
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|local| local.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc.from_utc_datetime(&naive));
     let rest = captures["rest"].trim();
     let words: Vec<&str> = rest.split_whitespace().collect();
     let mut meeting_id = None;
@@ -110,7 +132,7 @@ fn parse_folder(name: &str) -> Option<ParsedFolder> {
     Some(ParsedFolder {
         meeting_id,
         topic,
-        started_at: Some(Utc.from_utc_datetime(&naive)),
+        started_at: Some(started_at),
     })
 }
 
@@ -152,12 +174,45 @@ fn compile_patterns(patterns: &[String]) -> Result<Vec<Regex>> {
         .collect()
 }
 
-fn has_active_artifact(folder: &Path, patterns: &[Regex]) -> bool {
+/// Files the operating system or Zoom drop into recording folders that are not recordings.
+fn is_os_junk(name: &str) -> bool {
+    ["desktop.ini", "thumbs.db", ".ds_store", "recording.conf"]
+        .iter()
+        .any(|junk| name.eq_ignore_ascii_case(junk))
+}
+
+/// The files of a meeting folder: those directly inside it plus those in its `Audio Record`
+/// subfolder, where Zoom keeps per-participant audio.
+fn meeting_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     let Ok(entries) = std::fs::read_dir(folder) else {
-        return false;
+        return files;
     };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name().to_string_lossy().to_string();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            files.push(path);
+        } else if path.is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("Audio Record")
+        {
+            if let Ok(inner) = std::fs::read_dir(&path) {
+                files.extend(inner.flatten().map(|e| e.path()).filter(|p| p.is_file()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn has_active_artifact(files: &[PathBuf], patterns: &[Regex]) -> bool {
+    files.iter().any(|path| {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         patterns.iter().any(|pattern| pattern.is_match(&name))
     })
 }
@@ -188,7 +243,8 @@ pub fn discover_recordings(config: &DiscoveryConfig) -> Result<Vec<MeetingRecord
             if !seen_folders.insert(folder.clone()) {
                 continue;
             }
-            let active = has_active_artifact(&folder, &patterns);
+            let files = meeting_files(&folder);
+            let active = has_active_artifact(&files, &patterns);
             let internal_id = uuid::Uuid::new_v4().to_string();
             meetings.push(MeetingRecord {
                 id: internal_id.clone(),
@@ -199,13 +255,12 @@ pub fn discover_recordings(config: &DiscoveryConfig) -> Result<Vec<MeetingRecord
                 assets: Vec::new(),
             });
 
-            let entries = match std::fs::read_dir(&folder) {
-                Ok(entries) => entries,
-                Err(_) => continue,
-            };
-            for file in entries.flatten() {
-                let path = file.path();
-                if !path.is_file() {
+            for path in files {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if is_os_junk(&name) {
                     continue;
                 }
                 let Ok(metadata) = std::fs::metadata(&path) else {
@@ -222,7 +277,7 @@ pub fn discover_recordings(config: &DiscoveryConfig) -> Result<Vec<MeetingRecord
                     id: uuid::Uuid::new_v4().to_string(),
                     meeting_id: internal_id.clone(),
                     path: path.clone(),
-                    file_name: file.file_name().to_string_lossy().to_string(),
+                    file_name: name,
                     kind: classify(&path),
                     size: metadata.len(),
                     modified_at: modified,
@@ -266,5 +321,147 @@ mod tests {
         assert_eq!(config.stability_seconds, 15);
         assert_eq!(config.max_depth, 5);
         assert_eq!(config.artifact_patterns, default_artifact_patterns());
+    }
+
+    fn scan(root: &Path) -> Vec<MeetingRecord> {
+        discover_recordings(&DiscoveryConfig {
+            roots: vec![root.to_path_buf()],
+            stability_seconds: 0,
+            ..DiscoveryConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn meeting_folder(root: &Path, files: &[&str]) -> PathBuf {
+        let folder = root.join("2026-12-05 09.30.00 Weekly sync 123456789");
+        for file in files {
+            let path = folder.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"data").unwrap();
+        }
+        folder
+    }
+
+    fn names(meeting: &MeetingRecord) -> Vec<&str> {
+        let mut names: Vec<&str> = meeting
+            .assets
+            .iter()
+            .map(|a| a.file_name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn the_zoom_marker_pattern_only_matches_a_trailing_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        meeting_folder(temp.path(), &["video.mp4", "agenda.zoomnotes.txt"]);
+        let meetings = scan(temp.path());
+        // A name that merely contains ".zoom" is not an in-progress marker.
+        assert!(
+            meetings[0].assets.iter().all(|asset| asset.ready),
+            "{meetings:?}"
+        );
+
+        let busy = tempfile::tempdir().unwrap();
+        meeting_folder(busy.path(), &["video.mp4", "video.mp4.zoom"]);
+        assert!(scan(busy.path())[0].assets.iter().all(|asset| !asset.ready));
+
+        let converting = tempfile::tempdir().unwrap();
+        meeting_folder(
+            converting.path(),
+            &["video.mp4", "double_click_to_convert_01.tmp"],
+        );
+        assert!(scan(converting.path())[0]
+            .assets
+            .iter()
+            .all(|asset| !asset.ready));
+    }
+
+    #[test]
+    fn operating_system_files_are_not_recordings() {
+        let temp = tempfile::tempdir().unwrap();
+        meeting_folder(
+            temp.path(),
+            &[
+                ".DS_Store",
+                "Thumbs.db",
+                "desktop.ini",
+                "recording.conf",
+                "THUMBS.DB",
+                "video.mp4",
+            ],
+        );
+        let meetings = scan(temp.path());
+        assert_eq!(names(&meetings[0]), vec!["video.mp4"]);
+    }
+
+    #[test]
+    fn audio_record_subfolder_files_are_discovered_and_gate_readiness() {
+        let temp = tempfile::tempdir().unwrap();
+        meeting_folder(
+            temp.path(),
+            &[
+                "video.mp4",
+                "Audio Record/audioJane123.m4a",
+                "Audio Record/audioBob456.m4a",
+            ],
+        );
+        let meetings = scan(temp.path());
+        assert_eq!(
+            names(&meetings[0]),
+            vec!["audioBob456.m4a", "audioJane123.m4a", "video.mp4"]
+        );
+        let audio = meetings[0]
+            .assets
+            .iter()
+            .find(|a| a.file_name == "audioJane123.m4a")
+            .unwrap();
+        assert_eq!(audio.kind, AssetKind::Audio);
+        assert!(audio.path.ends_with("Audio Record/audioJane123.m4a"));
+        assert!(audio.ready);
+
+        // A temporary file inside the subfolder means the meeting is still being written.
+        let busy = tempfile::tempdir().unwrap();
+        meeting_folder(busy.path(), &["video.mp4", "Audio Record/audio1.m4a.tmp"]);
+        assert!(scan(busy.path())[0].assets.iter().all(|a| !a.ready));
+    }
+
+    #[test]
+    fn folder_times_are_local_times_converted_to_utc() {
+        use chrono::FixedOffset;
+        let plus_eight = FixedOffset::east_opt(8 * 3600).unwrap();
+        let parsed =
+            parse_folder_in("2026-12-05 09.30.00 Product sync 1234567890", &plus_eight).unwrap();
+        assert_eq!(
+            parsed.started_at.unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 5, 1, 30, 0).unwrap()
+        );
+        // Crossing midnight changes the UTC date, which decides the archive folder.
+        let parsed = parse_folder_in("2026-12-06 07.00.00 Early 1234567890", &plus_eight).unwrap();
+        assert_eq!(
+            parsed.started_at.unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 5, 23, 0, 0).unwrap()
+        );
+        let west = FixedOffset::west_opt(5 * 3600).unwrap();
+        let parsed = parse_folder_in("2026-12-05 22.00.00 Late 1234567890", &west).unwrap();
+        assert_eq!(
+            parsed.started_at.unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 6, 3, 0, 0).unwrap()
+        );
+        // The production parser uses the system zone and still produces an instant.
+        assert!(parse_folder("2026-12-05 09.30.00 Product sync 1234567890")
+            .unwrap()
+            .started_at
+            .is_some());
+    }
+
+    #[test]
+    fn the_default_root_follows_the_platform_documents_folder() {
+        let roots = default_roots();
+        if let Some(documents) = dirs::document_dir() {
+            assert_eq!(roots, vec![documents.join("Zoom")]);
+        }
+        assert!(roots.iter().all(|root| root.ends_with("Zoom")));
     }
 }

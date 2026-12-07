@@ -9,6 +9,7 @@ description = "Reusable Zoom recording discovery, queue, ledger, destination, an
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+dirs = "6"
 object_store.workspace = true
 futures-util.workspace = true
 regex.workspace = true
