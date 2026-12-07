@@ -19,7 +19,7 @@ pub const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// A link slower than this cannot finish a multi-megabyte part before the timeout.
 pub const MIN_THROUGHPUT_BYTES_PER_SECOND: u64 = 32_000;
 /// Upper bound for the whole-request timeout, however large the request.
-pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 
 /// Whole-request timeout for a request that moves up to `bytes`: the idle allowance plus
 /// the time those bytes need at [`MIN_THROUGHPUT_BYTES_PER_SECOND`], capped at
@@ -76,6 +76,7 @@ mod tests {
     fn production_timeouts_are_bounded() {
         assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(15));
         assert_eq!(IDLE_READ_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(MAX_REQUEST_TIMEOUT, Duration::from_secs(3 * 60 * 60));
         build_http_client().expect("production HTTP client should build");
     }
 
@@ -90,7 +91,10 @@ mod tests {
         // A larger chunk gets proportionally longer, and every size gets at least as long
         // as the time it needs at the minimum throughput.
         assert_eq!(request_timeout(64 * MIB), Duration::from_secs(60 + 2098));
-        for bytes in [MIB, 8 * MIB, 64 * MIB, 128 * MIB] {
+        // The largest accepted part (256 MiB) needs 8389 s at the floor rate; the cap
+        // leaves room for the idle allowance on top.
+        assert_eq!(request_timeout(256 * MIB), Duration::from_secs(60 + 8389));
+        for bytes in [MIB, 8 * MIB, 64 * MIB, 128 * MIB, 256 * MIB] {
             assert!(request_timeout(bytes).as_secs() >= bytes / MIN_THROUGHPUT_BYTES_PER_SECOND);
         }
         // Bounded however large the request is.
