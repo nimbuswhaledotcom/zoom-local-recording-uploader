@@ -10,13 +10,18 @@ reused by other tools.
 
 - Discovers Zoom local-recording folders on Windows, macOS, and Linux from the platform
   default plus user-configured roots.
-- Recognizes video, audio-only, transcript, chat, caption, and other files. The artifact
-  list used to detect in-progress recordings is data, not hard-coded control flow.
+- Recognizes video, audio-only (including the per-participant files in a meeting's
+  `Audio Record` folder), transcript, chat, caption, and other files, and ignores operating
+  system files such as `.DS_Store` and `Thumbs.db`. The artifact list used to detect
+  in-progress recordings is data, not hard-coded control flow. Folder timestamps are read as
+  local time and stored as UTC.
 - Uses a local SQLite ledger as the source of truth. Job identity is
   `(destination_id, fingerprint)`, so repeated scans or process restarts never create a
   second upload for an unchanged asset.
-- Uploads with bounded concurrency and exponential backoff. The attempt history is capped
-  at 50 rows per job; aggregate status remains in `upload_jobs`.
+- Uploads with bounded concurrency. Transient failures are retried with exponential,
+  jittered backoff inside the same run; permanent failures (rejected credentials, missing
+  source file, forbidden requests) are not. The attempt history is capped at 50 rows per
+  job; aggregate status remains in `upload_jobs`.
 - Verifies every object by reading it back and comparing size and SHA-256 before marking
   it verified. Metadata is written only after verification; a `verified` job that has not
   yet been published resumes at manifest writing, not at byte one.
@@ -179,8 +184,16 @@ production configurations should use references so the durable file contains no 
 }
 ```
 
-Create a least-privilege key limited to the target bucket/prefix. For MinIO and other
-private endpoints, set `endpoint` and usually `path_style: true`.
+Create a least-privilege key limited to the target bucket/prefix. It needs `PutObject`,
+`GetObject`, `DeleteObject` (for the connection test), and `AbortMultipartUpload`;
+`ListBucket` is not required.
+`path_style` defaults to `true` when `endpoint` is set (MinIO and most compatible stores)
+and `false` for AWS. Plain-HTTP endpoints are refused unless `allow_http` is `true`.
+
+Files are sent as multipart uploads in parts of at least 8 MiB (S3 rejects smaller ones),
+and a failed or stopped upload aborts its multipart upload. A crash can still leave an
+incomplete multipart upload behind; add a bucket lifecycle rule that aborts incomplete
+multipart uploads after a few days.
 
 ### Azure Blob
 
@@ -249,6 +262,11 @@ For SFTP, either use `password` or `private_key` plus `passphrase`. With
 `known_hosts` (or the platform default); startup fails closed rather than silently
 trusting a changed key.
 
+Plain `ftp` sends the password and the recordings unencrypted, so it is refused unless the
+configuration sets `"allow_insecure_ftp": true`; prefer `ftps` or `sftp`. Connections are
+reused between operations and every network call has a connect and an I/O timeout. `root`
+and remote keys may not contain backslashes, control characters, or `.`/`..` segments.
+
 ## Verification, retries, and idempotency
 
 The ledger states progress as `discovered` → `queued` → `uploading` → `verified` →
@@ -257,7 +275,13 @@ the remote object is read back and its size and SHA-256 match. The manifest/inde
 separate, so a crash after verify resumes at metadata publication. Partial uploads resume
 when the destination exposes a resumable offset; otherwise the next attempt restarts from a
 known-clean state. Attempts are capped by `max_attempts` and retained history is capped at
-50 rows per job.
+50 rows per job. A run waits out the backoff of failed jobs and retries them until they
+succeed or run out of attempts; stopping the run cancels the wait. Jobs a previous run left
+`uploading` or `paused` are put back in the queue when the next run starts.
+
+The remote key a file was written to is stored with its job, and the manifest always lists
+that key. Publishing never replaces `index.json` or a manifest it could not read or parse:
+it stops with an error and leaves the job `verified` so the next run retries it.
 
 The manifest contains source identity, remote path, size, SHA-256, timestamps, and final
 status. It is merged idempotently and never overwrites a good record with a partial one.

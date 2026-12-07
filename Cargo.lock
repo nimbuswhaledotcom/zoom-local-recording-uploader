@@ -5260,6 +5260,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "dirs 6.0.0",
  "futures-util",
  "hex",
  "native-tls",
