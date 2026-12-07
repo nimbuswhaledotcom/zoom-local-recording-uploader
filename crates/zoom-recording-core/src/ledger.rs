@@ -14,9 +14,14 @@ pub struct DestinationConfig {
     pub id: String,
     pub name: String,
     pub kind: String,
+    #[serde(default = "default_concurrency")]
     pub concurrency: usize,
     #[serde(default)]
     pub config: serde_json::Value,
+}
+
+fn default_concurrency() -> usize {
+    2
 }
 
 #[derive(Debug, Clone)]

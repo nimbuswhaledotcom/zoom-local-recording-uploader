@@ -10,6 +10,7 @@ use zoom_recording_core::queue::{QueueLimits, UploadQueue};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadRequest {
+    #[serde(default)]
     pub discovery: DiscoveryConfig,
     pub destination: DestinationConfig,
     #[serde(default)]
@@ -22,6 +23,8 @@ pub struct UploadRequest {
 pub async fn run_agent_once(
     mut request: UploadRequest,
 ) -> Result<zoom_recording_core::RunReport, zoom_recording_core::CoreError> {
+    let limits: QueueLimits = request.limits.take().unwrap_or_default();
+    limits.validate()?;
     let ledger_path = request.ledger_path.take().unwrap_or_else(|| {
         std::env::var("ZOOM_UPLOADER_LEDGER")
             .map(std::path::PathBuf::from)
@@ -58,7 +61,6 @@ pub async fn run_agent_once(
     ledger.record_discovery(&meetings)?;
     ledger.enqueue_ready(&request.destination.id)?;
 
-    let limits = request.limits.unwrap_or_default();
     let destination_concurrency = request.destination.concurrency;
     let queue = UploadQueue::new(
         ledger,
@@ -68,4 +70,37 @@ pub async fn run_agent_once(
         destination_concurrency,
     );
     queue.run_until_idle().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The request shape documented in the README must deserialize as written.
+    #[test]
+    fn documented_agent_config_deserializes_with_defaults() {
+        let request: UploadRequest = serde_json::from_str(
+            r#"{
+                "destination": {"id": "primary", "name": "Primary", "kind": "local",
+                                "config": {"root": "/archive"}},
+                "limits": {"max_attempts": 3, "bytes_per_second": 2000000}
+            }"#,
+        )
+        .expect("minimal agent config should deserialize");
+        assert_eq!(request.destination.concurrency, 2);
+        assert_eq!(request.discovery.stability_seconds, 15);
+        assert!(!request.discovery.roots.is_empty());
+        let limits = request.limits.unwrap();
+        assert_eq!(limits.max_attempts, 3);
+        assert_eq!(limits.chunk_bytes, QueueLimits::default().chunk_bytes);
+        assert_eq!(limits.global_concurrency, 4);
+        assert!(request.selected.is_none() && request.ledger_path.is_none());
+    }
+
+    #[test]
+    fn zero_chunk_bytes_is_rejected() {
+        let limits: QueueLimits = serde_json::from_str(r#"{"chunk_bytes": 0}"#).unwrap();
+        assert!(limits.validate().is_err());
+        assert!(QueueLimits::default().validate().is_ok());
+    }
 }

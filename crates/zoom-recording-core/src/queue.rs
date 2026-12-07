@@ -17,6 +17,7 @@ use crate::model::UploadJobStatus;
 use crate::CoreError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QueueLimits {
     pub max_attempts: u32,
     pub base_retry_seconds: u64,
@@ -36,6 +37,16 @@ impl Default for QueueLimits {
             global_concurrency: 4,
             bytes_per_second: None,
         }
+    }
+}
+
+impl QueueLimits {
+    /// Reject limits that would make the queue spin or send empty parts.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.chunk_bytes == 0 {
+            return Err(CoreError::InvalidInput("chunk_bytes must be > 0".into()));
+        }
+        Ok(())
     }
 }
 
@@ -140,6 +151,7 @@ impl UploadQueue {
     }
 
     pub async fn run_until_idle(&self) -> crate::Result<RunReport> {
+        self.limits.validate()?;
         let mut report = RunReport::default();
         loop {
             if self.stopped.load(Ordering::Relaxed) {
