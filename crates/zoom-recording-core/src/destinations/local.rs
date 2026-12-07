@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{
     DestinationFailure, DestinationProvider, DestinationResult, PutResult, TestConnectionReport,
@@ -24,17 +24,30 @@ impl LocalFolderDestination {
         if key.is_empty() {
             return Err(DestinationFailure::permanent("destination key is empty"));
         }
+        // Backslash is a separator on Windows and a legal file-name character elsewhere;
+        // reject it everywhere so a key means the same thing on every platform.
         let relative = Path::new(key);
-        if relative.is_absolute()
-            || relative
+        if key.contains('\\')
+            || key.contains('\0')
+            || !relative
                 .components()
-                .any(|c| c == std::path::Component::ParentDir)
+                .all(|component| matches!(component, Component::Normal(_)))
         {
             return Err(DestinationFailure::permanent(format!(
                 "invalid relative destination key: {key}"
             )));
         }
         Ok(self.root.join(relative))
+    }
+
+    /// Deterministic partial-upload path for a destination file, so an interrupted upload
+    /// can be resumed and never leaves a differently named orphan behind.
+    fn part_path(path: &Path) -> PathBuf {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "upload".to_owned());
+        path.with_file_name(format!("{name}.part"))
     }
 }
 
@@ -69,7 +82,18 @@ impl DestinationProvider for LocalFolderDestination {
 
     async fn object_exists(&self, key: &str) -> DestinationResult<bool> {
         let path = self.resolve(key)?;
-        Ok(tokio::fs::try_exists(path).await.unwrap_or(false))
+        tokio::fs::try_exists(path)
+            .await
+            .map_err(|err| DestinationFailure::transient(format!("stat failed: {err}")))
+    }
+
+    async fn remote_size(&self, key: &str) -> DestinationResult<Option<u64>> {
+        let path = self.resolve(key)?;
+        match tokio::fs::metadata(path).await {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(DestinationFailure::transient(format!("stat failed: {err}"))),
+        }
     }
 
     async fn read_range(
@@ -86,12 +110,21 @@ impl DestinationProvider for LocalFolderDestination {
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(|err| DestinationFailure::transient(format!("seek failed: {err}")))?;
+        // A single read may return fewer bytes than requested even before end of file, so
+        // keep reading until the buffer is full or the file ends.
         let mut buffer = vec![0_u8; length];
-        let read = file
-            .read(&mut buffer)
-            .await
-            .map_err(|err| DestinationFailure::transient(format!("read failed: {err}")))?;
-        buffer.truncate(read);
+        let mut filled = 0;
+        while filled < length {
+            let read = file
+                .read(&mut buffer[filled..])
+                .await
+                .map_err(|err| DestinationFailure::transient(format!("read failed: {err}")))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        buffer.truncate(filled);
         Ok(buffer)
     }
 
@@ -121,7 +154,7 @@ impl DestinationProvider for LocalFolderDestination {
     async fn begin_upload(
         &self,
         key: &str,
-        _size: u64,
+        size: u64,
         resume_from: Option<u64>,
     ) -> DestinationResult<UploadSession> {
         let path = self.resolve(key)?;
@@ -130,23 +163,33 @@ impl DestinationProvider for LocalFolderDestination {
                 DestinationFailure::transient(format!("create folder failed: {err}"))
             })?;
         }
-        let temporary = sidecar_path(&path, "part");
-        if resume_from == Some(0) {
-            let _ = tokio::fs::remove_file(&temporary).await;
-        }
-        let existing = if resume_from.is_some() {
-            tokio::fs::metadata(&temporary)
-                .await
-                .map(|meta| meta.len())
-                .unwrap_or(0)
-        } else {
+        let part = Self::part_path(&path);
+        let existing = match tokio::fs::metadata(&part).await {
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => {
+                return Err(DestinationFailure::transient(format!(
+                    "stat partial upload failed: {err}"
+                )))
+            }
+        };
+        // Start over when asked to, or when the leftover cannot belong to this file.
+        let restart = matches!(resume_from, None | Some(0)) || existing > size;
+        let next_offset = if restart {
+            if existing > 0 {
+                tokio::fs::remove_file(&part).await.map_err(|err| {
+                    DestinationFailure::transient(format!("reset partial upload failed: {err}"))
+                })?;
+            }
             0
+        } else {
+            existing
         };
         Ok(UploadSession {
             key: key.to_owned(),
-            next_offset: existing,
+            next_offset,
             parts: Vec::new(),
-            state: serde_json::json!({ "temporary": temporary }),
+            state: serde_json::json!({ "part": part }),
         })
     }
 
@@ -155,28 +198,36 @@ impl DestinationProvider for LocalFolderDestination {
         session: &mut UploadSession,
         chunk: bytes::Bytes,
     ) -> DestinationResult<UploadedPart> {
-        use tokio::io::AsyncWriteExt;
-        let temporary = session
-            .state
-            .get("temporary")
-            .and_then(|value| value.as_str())
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                DestinationFailure::permanent("local upload session has no temporary path")
-            })?;
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+        let part = session_part(session)?;
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
-            .append(true)
-            .open(temporary)
+            .truncate(false)
+            .write(true)
+            .open(&part)
             .await
-            .map_err(|err| DestinationFailure::transient(format!("append open failed: {err}")))?;
-        let size = chunk.len() as u64;
+            .map_err(|err| DestinationFailure::transient(format!("part open failed: {err}")))?;
+        let length = file
+            .metadata()
+            .await
+            .map_err(|err| DestinationFailure::transient(format!("part stat failed: {err}")))?
+            .len();
+        if length < session.next_offset {
+            return Err(DestinationFailure::transient(format!(
+                "partial upload has {length} bytes but the session is at {}",
+                session.next_offset
+            )));
+        }
+        file.seek(std::io::SeekFrom::Start(session.next_offset))
+            .await
+            .map_err(|err| DestinationFailure::transient(format!("part seek failed: {err}")))?;
         file.write_all(&chunk)
             .await
-            .map_err(|err| DestinationFailure::transient(format!("append write failed: {err}")))?;
+            .map_err(|err| DestinationFailure::transient(format!("part write failed: {err}")))?;
         file.flush()
             .await
-            .map_err(|err| DestinationFailure::transient(format!("append flush failed: {err}")))?;
+            .map_err(|err| DestinationFailure::transient(format!("part flush failed: {err}")))?;
+        let size = chunk.len() as u64;
         let part = UploadedPart {
             number: session.parts.len() + 1,
             size,
@@ -188,20 +239,11 @@ impl DestinationProvider for LocalFolderDestination {
     }
 
     async fn complete_upload(&self, session: UploadSession) -> DestinationResult<PutResult> {
-        let temporary = session
-            .state
-            .get("temporary")
-            .and_then(|value| value.as_str())
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                DestinationFailure::permanent("local upload session has no temporary path")
-            })?;
+        let part = session_part(&session)?;
         let destination = self.resolve(&session.key)?;
-        tokio::fs::rename(temporary, destination)
-            .await
-            .map_err(|err| {
-                DestinationFailure::transient(format!("finalize rename failed: {err}"))
-            })?;
+        tokio::fs::rename(part, destination).await.map_err(|err| {
+            DestinationFailure::transient(format!("finalize rename failed: {err}"))
+        })?;
         Ok(PutResult::default())
     }
 
@@ -217,6 +259,15 @@ impl DestinationProvider for LocalFolderDestination {
     }
 }
 
+fn session_part(session: &UploadSession) -> DestinationResult<PathBuf> {
+    session
+        .state
+        .get("part")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| DestinationFailure::permanent("local upload session has no part path"))
+}
+
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let file_name = path
         .file_name()
@@ -224,4 +275,168 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
         .unwrap_or_else(|| "upload".to_owned());
     let unique = uuid::Uuid::new_v4();
     path.with_file_name(format!("{file_name}.{unique}.{suffix}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files_in(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn send(
+        destination: &LocalFolderDestination,
+        key: &str,
+        size: u64,
+        resume: Option<u64>,
+        chunks: &[&[u8]],
+    ) -> UploadSession {
+        let mut session = destination.begin_upload(key, size, resume).await.unwrap();
+        for chunk in chunks {
+            destination
+                .put_part(&mut session, bytes::Bytes::copy_from_slice(chunk))
+                .await
+                .unwrap();
+        }
+        session
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_upload_resumes_from_its_partial_file() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = LocalFolderDestination::new(root.path());
+        let key = "2026/12/05/meeting-a.mp4";
+
+        // First attempt writes 4 of 10 bytes, then "crashes" without completing.
+        let first = send(&destination, key, 10, Some(0), &[b"0123"]).await;
+        assert_eq!(first.next_offset, 4);
+        let folder = root.path().join("2026/12/05");
+        assert_eq!(files_in(&folder), vec!["meeting-a.mp4.part"]);
+
+        // The next attempt finds the same partial file and continues after byte 4.
+        let mut resumed = destination.begin_upload(key, 10, Some(4)).await.unwrap();
+        assert_eq!(resumed.next_offset, 4);
+        destination
+            .put_part(&mut resumed, bytes::Bytes::from_static(b"456789"))
+            .await
+            .unwrap();
+        destination.complete_upload(resumed).await.unwrap();
+
+        assert_eq!(
+            std::fs::read(folder.join("meeting-a.mp4")).unwrap(),
+            b"0123456789"
+        );
+        // Completion leaves nothing but the finished file.
+        assert_eq!(files_in(&folder), vec!["meeting-a.mp4"]);
+    }
+
+    #[tokio::test]
+    async fn restarting_discards_stale_or_oversized_partial_files() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = LocalFolderDestination::new(root.path());
+        let key = "a.mp4";
+        let part = root.path().join("a.mp4.part");
+
+        std::fs::write(&part, b"stale-bytes-from-another-file-version").unwrap();
+        // Asked to restart from zero.
+        let session = destination.begin_upload(key, 10, Some(0)).await.unwrap();
+        assert_eq!(session.next_offset, 0);
+        assert!(!part.exists());
+
+        // A leftover longer than the file cannot be a prefix of it, even when resuming.
+        std::fs::write(&part, b"way too long for ten bytes").unwrap();
+        let session = destination.begin_upload(key, 10, Some(5)).await.unwrap();
+        assert_eq!(session.next_offset, 0);
+        assert!(!part.exists());
+
+        // No resume request at all also starts clean.
+        std::fs::write(&part, b"123").unwrap();
+        assert_eq!(
+            destination
+                .begin_upload(key, 10, None)
+                .await
+                .unwrap()
+                .next_offset,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_attempts_reuse_one_part_path_and_never_leak_files() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = LocalFolderDestination::new(root.path());
+        for _ in 0..3 {
+            send(&destination, "dir/x.mp4", 8, Some(0), &[b"abcd"]).await;
+        }
+        // Three interrupted attempts, still exactly one (deterministic) partial file.
+        assert_eq!(files_in(&root.path().join("dir")), vec!["x.mp4.part"]);
+    }
+
+    #[tokio::test]
+    async fn keys_must_be_plain_relative_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = LocalFolderDestination::new(root.path());
+        for key in [
+            "",
+            "/etc/passwd",
+            "../outside",
+            "a/../../outside",
+            "./x",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(
+                destination.resolve(key).is_err(),
+                "key {key:?} should be rejected"
+            );
+            assert!(destination.write_small(key, b"x".to_vec()).await.is_err());
+            assert!(destination.begin_upload(key, 1, None).await.is_err());
+        }
+        assert!(destination.resolve("2026/12/05/meeting-1.mp4").is_ok());
+        assert!(!root.path().parent().unwrap().join("outside").exists());
+    }
+
+    #[tokio::test]
+    async fn reads_report_sizes_and_end_of_file() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = LocalFolderDestination::new(root.path());
+        destination
+            .write_small("d.json", b"0123456789".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(destination.remote_size("d.json").await.unwrap(), Some(10));
+        assert_eq!(destination.remote_size("absent").await.unwrap(), None);
+        assert_eq!(
+            destination.read_range("d.json", 2, 3).await.unwrap(),
+            b"234"
+        );
+        assert_eq!(
+            destination.read_range("d.json", 8, 100).await.unwrap(),
+            b"89"
+        );
+        assert!(destination
+            .read_range("d.json", 10, 4)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!destination.object_exists("absent").await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn existence_check_reports_real_errors_instead_of_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = LocalFolderDestination::new(root.path());
+        std::fs::write(root.path().join("file"), b"x").unwrap();
+        // "file/child" cannot exist, but this is an error (not a directory), not "missing".
+        let result = destination.object_exists("file/child").await;
+        assert!(result.is_err(), "{result:?}");
+    }
 }
