@@ -1,3 +1,5 @@
+pub mod api;
+pub mod cli;
 pub mod credentials;
 pub mod provider;
 
@@ -9,6 +11,7 @@ use zoom_recording_core::discovery::DiscoveryConfig;
 use zoom_recording_core::ledger::{DestinationConfig, Ledger};
 use zoom_recording_core::model::RecordingAsset;
 use zoom_recording_core::queue::{QueueLimits, UploadQueue};
+use zoom_recording_core::{CoreError, RunReport};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadRequest {
@@ -22,9 +25,21 @@ pub struct UploadRequest {
     pub ledger_path: Option<std::path::PathBuf>,
 }
 
-pub async fn run_agent_once(
+/// Run one complete cycle: discover, queue, upload, verify, and publish metadata.
+pub async fn run_agent_once(request: UploadRequest) -> Result<RunReport, CoreError> {
+    run_agent_until(request, std::future::pending()).await
+}
+
+/// Like [`run_agent_once`], but stops gracefully when `shutdown` completes: transfers in
+/// progress are paused (and aborted at the destination where that frees resources), their
+/// progress is saved, and the report so far is returned. The next run resumes them.
+pub async fn run_agent_until<S>(
     mut request: UploadRequest,
-) -> Result<zoom_recording_core::RunReport, zoom_recording_core::CoreError> {
+    shutdown: S,
+) -> Result<RunReport, CoreError>
+where
+    S: std::future::Future<Output = ()>,
+{
     let limits: QueueLimits = request.limits.take().unwrap_or_default();
     limits.validate()?;
     let ledger_path = request.ledger_path.take().unwrap_or_else(|| {
@@ -37,19 +52,21 @@ pub async fn run_agent_once(
                     .join("ledger.sqlite3")
             })
     });
-    let ledger = Arc::new(Ledger::open(&ledger_path)?);
-    let provider = provider::destination_provider(&request.destination)?;
+
+    // Opening the ledger and building the provider (which may read the keychain) block.
+    let destination = request.destination.clone();
+    let (ledger, provider) = api::blocking(move || {
+        let ledger = Arc::new(Ledger::open(&ledger_path)?);
+        let provider = provider::destination_provider(&destination)?;
+        Ok((ledger, provider))
+    })
+    .await?;
     provider
         .ensure_root()
         .await
-        .map_err(|error| zoom_recording_core::CoreError::Destination(error.to_string()))?;
+        .map_err(|error| CoreError::Destination(error.to_string()))?;
 
-    let discovery_config = request.discovery.clone();
-    let mut meetings = tokio::task::spawn_blocking(move || {
-        zoom_recording_core::discover_recordings(&discovery_config)
-    })
-    .await
-    .map_err(|error| zoom_recording_core::CoreError::Ledger(error.to_string()))??;
+    let mut meetings = api::scan_recordings(request.discovery.clone()).await?;
     if let Some(selected) = &request.selected {
         let selected: HashSet<&std::path::Path> =
             selected.iter().map(|path| path.as_path()).collect();
@@ -61,25 +78,38 @@ pub async fn run_agent_once(
     }
     meetings.retain(|meeting| !meeting.assets.is_empty());
 
-    ledger.upsert_destination(&request.destination)?;
-    ledger.record_discovery(&meetings)?;
     // Queue only what this run discovered and was asked to upload. Assets recorded by
     // earlier runs (or filtered out by `selected`) must not be swept in.
-    let assets: Vec<RecordingAsset> = meetings
-        .iter()
-        .flat_map(|meeting| meeting.assets.iter().cloned())
-        .collect();
-    ledger.enqueue_assets(&request.destination.id, &assets)?;
+    let destination = request.destination.clone();
+    let queued_ledger = ledger.clone();
+    api::blocking(move || {
+        queued_ledger.upsert_destination(&destination)?;
+        queued_ledger.record_discovery(&meetings)?;
+        let assets: Vec<RecordingAsset> = meetings
+            .iter()
+            .flat_map(|meeting| meeting.assets.iter().cloned())
+            .collect();
+        queued_ledger.enqueue_assets(&destination.id, &assets)?;
+        Ok(())
+    })
+    .await?;
 
-    let destination_concurrency = request.destination.concurrency;
     let queue = UploadQueue::new(
         ledger,
         provider,
         &request.destination.id,
         limits,
-        destination_concurrency,
+        request.destination.concurrency,
     );
-    queue.run_until_idle().await
+    let run = queue.run_until_idle();
+    tokio::pin!(run);
+    tokio::select! {
+        report = &mut run => report,
+        () = shutdown => {
+            queue.stop();
+            run.await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -204,5 +234,76 @@ mod tests {
             .unwrap();
         assert_eq!(report.verified, 1);
         assert_eq!(media_files(&roots[1]).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn shutdown_pauses_the_upload_and_the_next_run_resumes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let zoom = temp.path().join("zoom");
+        let folder = zoom.join("2026-12-05 09.30.00 Long recording 111111111");
+        std::fs::create_dir_all(&folder).unwrap();
+        let data: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+        std::fs::write(folder.join("video.mp4"), &data).unwrap();
+        let ledger = temp.path().join("ledger.sqlite3");
+        let root = temp.path().join("dest");
+
+        // Throttled to ~20 kB/s the 200 kB upload would take ~10 s; stop it after 1 s.
+        let mut slow = request(&zoom, &ledger, "d", &root, None);
+        slow.limits = Some(QueueLimits {
+            bytes_per_second: Some(20_000),
+            chunk_bytes: 10_000,
+            ..QueueLimits::default()
+        });
+        let started = std::time::Instant::now();
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            run_agent_until(slow, tokio::time::sleep(std::time::Duration::from_secs(1))),
+        )
+        .await
+        .expect("a stop request must end the run promptly")
+        .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        assert_eq!(
+            (report.stopped, report.verified, report.manifested),
+            (1, 0, 0)
+        );
+        let jobs = Ledger::open(&ledger).unwrap().jobs("d").unwrap();
+        assert_eq!(jobs[0].status, zoom_recording_core::UploadJobStatus::Paused);
+        assert!(jobs[0].bytes_uploaded > 0 && jobs[0].bytes_uploaded < 200_000);
+
+        // A normal run picks the paused job up again and finishes it.
+        let report = run_agent_once(request(&zoom, &ledger, "d", &root, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.verified, report.manifested, report.failed),
+            (1, 1, 0)
+        );
+        let stored: Vec<_> = {
+            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, out);
+                    } else {
+                        out.push(path);
+                    }
+                }
+            }
+            let mut files = Vec::new();
+            walk(&root, &mut files);
+            files
+        };
+        let media = stored
+            .iter()
+            .find(|p| p.extension().is_some_and(|e| e == "mp4"))
+            .unwrap();
+        assert_eq!(std::fs::read(media).unwrap(), data);
+        assert!(
+            stored
+                .iter()
+                .all(|p| p.extension().is_none_or(|e| e != "part")),
+            "{stored:?}"
+        );
     }
 }
