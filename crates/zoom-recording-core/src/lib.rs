@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod manifest;
 pub mod model;
 pub mod queue;
+pub mod redact;
 
 #[cfg(test)]
 pub(crate) mod testing;

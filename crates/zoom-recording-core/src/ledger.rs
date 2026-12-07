@@ -12,7 +12,7 @@ pub const MAX_ATTEMPTS_RETAINED_PER_JOB: usize = 50;
 /// How long a statement waits for another connection's lock before failing.
 const BUSY_TIMEOUT_SECONDS: u64 = 5;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DestinationConfig {
     pub id: String,
     pub name: String,
@@ -25,6 +25,18 @@ pub struct DestinationConfig {
 
 fn default_concurrency() -> usize {
     2
+}
+
+impl std::fmt::Debug for DestinationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DestinationConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("concurrency", &self.concurrency)
+            .field("config", &crate::redact::redact_config(&self.config))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -71,13 +83,19 @@ fn connection_error(error: rusqlite::Error) -> CoreError {
 }
 
 impl Ledger {
+    /// Open (creating if needed) the ledger at `path`.
+    ///
+    /// On Unix the ledger directory is created readable only by the current user (0700) and
+    /// the database file is restricted to 0600, since it holds file names and meeting topics.
+    /// Pre-existing parent directories are left alone.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                create_private_dir(parent)?;
             }
         }
+        restrict_file(path)?;
         let connection = Connection::open(path).map_err(connection_error)?;
         connection
             .busy_timeout(std::time::Duration::from_secs(BUSY_TIMEOUT_SECONDS))
@@ -92,6 +110,7 @@ impl Ledger {
             connection: Mutex::new(connection),
         };
         ledger.migrate()?;
+        restrict_file(path)?;
         Ok(ledger)
     }
 
@@ -208,7 +227,9 @@ impl Ledger {
                     destination.name,
                     destination.kind,
                     destination.concurrency as i64,
-                    destination.config.to_string(),
+                    // Secrets must never reach the ledger file; credentials are resolved
+                    // from the keychain again whenever a destination is used.
+                    crate::redact::redact_config(&destination.config).to_string(),
                     Utc::now().to_rfc3339()
                 ],
             )
@@ -578,6 +599,7 @@ impl Ledger {
         bytes_uploaded: u64,
     ) -> Result<()> {
         let next = retry_in.map(|duration| Utc::now() + duration);
+        let message = crate::redact::sanitize_message(message);
         let connection = self.connection.lock().map_err(|_| poisoned())?;
         connection
             .execute(
@@ -586,7 +608,7 @@ impl Ledger {
                        last_error=?1,next_attempt_at=?2,bytes_uploaded=?3,updated_at=?4
                    WHERE id=?5"#,
                 params![
-                    message,
+                    &message,
                     next.map(|value| value.to_rfc3339()),
                     bytes_uploaded as i64,
                     Utc::now().to_rfc3339(),
@@ -608,7 +630,10 @@ impl Ledger {
                     attempt.job_id,
                     attempt.status,
                     attempt.error_kind,
-                    attempt.message,
+                    attempt
+                        .message
+                        .as_deref()
+                        .map(crate::redact::sanitize_message),
                     attempt.bytes_transferred as i64,
                     attempt.started_at.to_rfc3339(),
                     attempt.finished_at.map(|value| value.to_rfc3339()),
@@ -717,6 +742,43 @@ fn map_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         started_at: parse_time(row.get(25)?),
         topic: row.get(26)?,
     })
+}
+
+/// Create `dir` (and missing parents) owner-only on Unix; existing directories are untouched.
+fn create_private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+/// Make the database file owner-only on Unix, creating it first so it is never briefly
+/// readable by others. SQLite gives the `-wal` and `-shm` files the same mode.
+fn restrict_file(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn parse_status(value: &str) -> UploadJobStatus {
@@ -1056,5 +1118,140 @@ mod tests {
         let connection = ledger.connection.lock().unwrap();
         connection.execute(sql, [])?;
         Ok(())
+    }
+
+    #[test]
+    fn secrets_are_never_written_to_the_ledger_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ledger.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let destination = DestinationConfig {
+            id: "d".into(),
+            name: "Direct credentials".into(),
+            kind: "s3".into(),
+            concurrency: 2,
+            config: serde_json::json!({
+                "bucket": "recordings",
+                "access_key_id": "AKIDVISIBLE",
+                "secret_access_key": "super-secret-value",
+                "session_token": "session-token-value",
+                "client_secret": {"$secret": "ZoomLocalUploader/d/client_secret"},
+            }),
+        };
+        ledger.upsert_destination(&destination).unwrap();
+        let stored = ledger.destinations().unwrap().remove(0).3;
+        assert_eq!(stored["bucket"], "recordings");
+        assert_eq!(stored["access_key_id"], "AKIDVISIBLE");
+        assert_eq!(stored["secret_access_key"], "<redacted>");
+        assert_eq!(
+            stored["client_secret"]["$secret"],
+            "ZoomLocalUploader/d/client_secret"
+        );
+        // Not even in the raw bytes of the database or its write-ahead log.
+        drop(ledger);
+        for entry in std::fs::read_dir(directory.path()).unwrap().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            for secret in ["super-secret-value", "session-token-value"] {
+                assert!(
+                    !bytes
+                        .windows(secret.len())
+                        .any(|window| window == secret.as_bytes()),
+                    "{secret} found in {:?}",
+                    entry.path()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn debug_output_of_a_destination_hides_secrets() {
+        let destination = DestinationConfig {
+            id: "d".into(),
+            name: "n".into(),
+            kind: "s3".into(),
+            concurrency: 1,
+            config: serde_json::json!({"secret_access_key": "super-secret-value", "bucket": "b"}),
+        };
+        let shown = format!("{destination:?}");
+        assert!(
+            shown.contains("bucket") && !shown.contains("super-secret-value"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn stored_errors_and_attempt_messages_are_sanitized() -> Result<()> {
+        let ledger = Ledger::in_memory()?;
+        let assets = two_asset_meeting(&ledger, "dest");
+        ledger.enqueue_assets("dest", &assets[..1])?;
+        let job = ledger.claim_due_jobs("dest", 1, 8)?.remove(0).job;
+        let leaky = "PUT https://up.example.com/session?upload_id=SESSIONTOKEN failed: \
+                     {\"access_token\":\"LEAKEDTOKEN\"} Bearer abc.def.ghi";
+        ledger.fail_job(&job.id, leaky, None, 0)?;
+        ledger.record_attempt(AttemptRecord {
+            id: 0,
+            job_id: job.id.clone(),
+            status: "failed".into(),
+            error_kind: Some("destination".into()),
+            message: Some(leaky.into()),
+            bytes_transferred: 0,
+            started_at: Utc::now(),
+            finished_at: None,
+        })?;
+        let connection = ledger.connection.lock().unwrap();
+        let last_error: String = connection
+            .query_row(
+                "SELECT last_error FROM upload_jobs WHERE id=?1",
+                params![job.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let message: String = connection
+            .query_row(
+                "SELECT message FROM attempts WHERE job_id=?1",
+                params![job.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for text in [last_error, message] {
+            for leaked in ["SESSIONTOKEN", "LEAKEDTOKEN", "abc.def.ghi"] {
+                assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+            }
+            assert!(text.contains("up.example.com/session"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ledger_directory_and_file_are_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+
+        // A directory the ledger creates is owner-only, and so is the database.
+        let created = root.path().join("data/uploader");
+        let path = created.join("ledger.sqlite3");
+        drop(Ledger::open(&path).unwrap());
+        assert_eq!(mode(&created), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        for sidecar in ["ledger.sqlite3-wal", "ledger.sqlite3-shm"] {
+            let sidecar = created.join(sidecar);
+            if sidecar.exists() {
+                assert_eq!(mode(&sidecar) & 0o077, 0, "{sidecar:?}");
+            }
+        }
+
+        // A loose existing file is tightened...
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(Ledger::open(&path).unwrap());
+        assert_eq!(mode(&path), 0o600);
+
+        // ...but a directory that already existed is never chmodded.
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(Ledger::open(shared.join("ledger.sqlite3")).unwrap());
+        assert_eq!(mode(&shared), 0o755);
     }
 }
