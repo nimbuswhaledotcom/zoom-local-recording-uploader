@@ -33,7 +33,7 @@ state out of its API:
 | `ledger` | SQLite persistence, migration, job identities, state transitions, reconciliation |
 | `queue` | Worker pool, retry/backoff, pause/resume, cancellation, bandwidth limiting |
 | `integrity` | Streaming SHA-256 and remote read-back verification |
-| `manifest` | Nimbus-compatible root index, dated manifests, and destination README |
+| `manifest` | Versioned root index, dated manifests, and destination README |
 | `destinations` | `DestinationProvider` trait and implementations |
 
 The core never reads or writes application settings directly. It receives immutable
@@ -134,7 +134,7 @@ reuploading media. Per-job retained attempts are capped at 50
 
 ## Destination layout
 
-The reusable metadata writer follows the Nimbus contract:
+The reusable metadata writer writes this layout:
 
 ```text
 <configured root>/

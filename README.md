@@ -25,8 +25,8 @@ reused by other tools.
 - Verifies every object by reading it back and comparing size and SHA-256 before marking
   it verified. Metadata is written only after verification; a `verified` job that has not
   yet been published resumes at manifest writing, not at byte one.
-- Publishes a Nimbus-compatible `index.json`, explanatory `README.md`, dated media keys,
-  and one `<meeting-id>.json` manifest per meeting.
+- Publishes a versioned `index.json` listing every meeting and file, an explanatory
+  `README.md`, dated media keys, and one `<meeting-id>.json` manifest per meeting.
 - Supports local folders, S3 and S3-compatible stores, Azure Blob, Google Drive, OneDrive,
   FTP, FTPS, and SFTP.
 
@@ -221,8 +221,9 @@ multipart uploads after a few days.
 }
 ```
 
-Use a stored access key or SAS token scoped to this container. Microsoft Entra ID OAuth is
-a later extension; the current MVP uses shared-key authentication.
+Use a storage account access key scoped to this container. The current version signs every
+request with shared-key authentication; a SAS token is not accepted, and Microsoft Entra ID
+OAuth is a later extension.
 
 ### Google Drive
 
