@@ -13,9 +13,7 @@ zoom-recording-core = { path = "../zoom-recording-core" }
 zoom-uploader-agent = { path = "../zoom-uploader-agent" }
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
-tauri = { version = "2", features = ["tray-icon"] }
-keyring = "3"
+tauri = { version = "2", features = [] }
 
 [lib]
 name = "zoom_local_uploader_lib"
