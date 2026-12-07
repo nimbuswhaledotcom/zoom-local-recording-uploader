@@ -145,7 +145,7 @@ impl DestinationProvider for LocalFolderDestination {
             .map_err(|err| {
                 DestinationFailure::transient(format!("temporary write failed: {err}"))
             })?;
-        tokio::fs::rename(&temporary, &path)
+        replace_file(&temporary, &path)
             .await
             .map_err(|err| DestinationFailure::transient(format!("atomic rename failed: {err}")))?;
         Ok(PutResult::default())
@@ -241,7 +241,7 @@ impl DestinationProvider for LocalFolderDestination {
     async fn complete_upload(&self, session: UploadSession) -> DestinationResult<PutResult> {
         let part = session_part(&session)?;
         let destination = self.resolve(&session.key)?;
-        tokio::fs::rename(part, destination).await.map_err(|err| {
+        replace_file(&part, &destination).await.map_err(|err| {
             DestinationFailure::transient(format!("finalize rename failed: {err}"))
         })?;
         Ok(PutResult::default())
@@ -275,6 +275,33 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
         .unwrap_or_else(|| "upload".to_owned());
     let unique = uuid::Uuid::new_v4();
     path.with_file_name(format!("{file_name}.{unique}.{suffix}"))
+}
+
+/// Rename `from` to `to`, replacing `to` when it already exists.
+///
+/// On Unix this is the single atomic `rename(2)` call. Windows rename can report
+/// `AlreadyExists` instead of replacing the destination, so fall back to removing the
+/// existing file and retrying once.
+async fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        tokio::fs::rename(from, to).await
+    }
+    #[cfg(windows)]
+    {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                match tokio::fs::remove_file(to).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                tokio::fs::rename(from, to).await
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -427,6 +454,47 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(!destination.object_exists("absent").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn overwriting_an_existing_small_document_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = LocalFolderDestination::new(root.path());
+        let key = "2026/12/05/meeting.json";
+        destination
+            .write_small_unchecked(key, b"old contents".to_vec())
+            .await
+            .unwrap();
+        destination
+            .write_small_unchecked(key, b"new contents".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join(key)).unwrap(),
+            b"new contents"
+        );
+        // The temporary sidecar is gone; only the replaced document remains.
+        assert_eq!(
+            files_in(&root.path().join("2026/12/05")),
+            vec!["meeting.json"]
+        );
+    }
+
+    #[tokio::test]
+    async fn overwriting_an_existing_upload_target_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = LocalFolderDestination::new(root.path());
+        let key = "2026/12/05/meeting.mp4";
+        let path = root.path().join(key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"old recording").unwrap();
+
+        let session = send(&destination, key, 8, Some(0), &[b"new data"]).await;
+        destination.complete_upload(session).await.unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new data");
+        // Completion leaves no partial or temporary file beside the replaced target.
+        assert_eq!(files_in(path.parent().unwrap()), vec!["meeting.mp4"]);
     }
 
     #[cfg(unix)]
